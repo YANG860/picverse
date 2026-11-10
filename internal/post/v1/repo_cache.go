@@ -11,6 +11,7 @@ import (
 	media "rednote/internal/media/models"
 	models "rednote/internal/post/models"
 	"rednote/packages/cache"
+	"rednote/packages/defaults"
 	"rednote/packages/logger"
 
 	"gorm.io/datatypes"
@@ -85,6 +86,17 @@ func NewCachedPostRepo(inner *PostRepoImpl, c cache.PostEntityCache, cfg *config
 	// 禁用 stat 缓存时不建 flight：否则常驻空转 worker 且无人收敛
 	if r.statCache {
 		r.bfStat = cache.NewBatchFlight(cc.FlightWorkers, cc.FlightBatchSize, cc.FlightTimeout, r.fetchStatAndFill)
+	}
+	// A0 观测落地：合并器计数周期进日志（分片/挂 flight 等 B 类优化的触发条件判定依据）
+	r.bfDetail.WatchStats(defaults.CacheFlightStatsInterval, func(s cache.FlightStats) {
+		r.log.Info("flight stats", "flight", "post.detail",
+			"batches", s.Batches, "claimed", s.Claimed, "fetched", s.Fetched, "joined", s.Joined, "pending", s.Pending)
+	})
+	if r.statCache {
+		r.bfStat.WatchStats(defaults.CacheFlightStatsInterval, func(s cache.FlightStats) {
+			r.log.Info("flight stats", "flight", "post.stat",
+				"batches", s.Batches, "claimed", s.Claimed, "fetched", s.Fetched, "joined", s.Joined, "pending", s.Pending)
+		})
 	}
 	return r
 }
@@ -322,6 +334,20 @@ func (r *CachedPostRepo) DeletePost(ctx context.Context, authorID, postID int64)
 // SetPostStatus 流转帖子状态（写后失效：发布/状态变更后不可读到旧状态）
 func (r *CachedPostRepo) SetPostStatus(ctx context.Context, postID int64, from, to postv1.PostStatus) (gen.ResultInfo, error) {
 	info, err := r.inner.SetPostStatus(ctx, postID, from, to)
+	if err == nil {
+		r.invalidate(ctx, postID)
+	}
+	return info, err
+}
+
+// GetMetaData 获取帖子元数据（直通 inner 不走实体缓存：供事务内读-改-写组合取权威旧值）
+func (r *CachedPostRepo) GetMetaData(ctx context.Context, postID int64) (bool, datatypes.JSONMap, error) {
+	return r.inner.GetMetaData(ctx, postID)
+}
+
+// ClearDraftAuditInfo 清除发布失败提示（写后失效）
+func (r *CachedPostRepo) ClearDraftAuditInfo(ctx context.Context, postID int64) (gen.ResultInfo, error) {
+	info, err := r.inner.ClearDraftAuditInfo(ctx, postID)
 	if err == nil {
 		r.invalidate(ctx, postID)
 	}

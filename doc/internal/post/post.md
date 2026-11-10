@@ -66,9 +66,20 @@
 媒体文件的**存在性/归属校验与资产引用计数统一由 BFF 维护**：两个写入口（`CreateDraft`/`UpdateDraftMedias`）只存关联，不做归属校验（`utils.ValidateMedia` 仅基础格式校验）。
 
 ### 发布链路
-`PublishDraft` 校验 uid==作者后，事务内 `SetPostStatus(DRAFT→AUDITING)` 并经 outbox 写 `AuditPost` 消息（见 [common.md](../common/common.md)），poller 投递 JetStream；consumer 审核通过后 `AUDITING→PUBLISHED` 并发发布消息（`internal/consumer/post_consumer.go`）。
+`PublishDraft` 校验 uid==作者后，事务内清除发布失败提示（`metadata.audit`，见下）并 `SetPostStatus(DRAFT→AUDITING)`，经 outbox 写 `AuditPost` 消息（见 [common.md](../common/common.md)），poller 投递 JetStream；consumer 审核通过后 `AUDITING→PUBLISHED` 并发发布消息（`internal/consumer/post_consumer.go`）。
 
-当前审核为**占位实现**：`PublishDraft` 不校验“图片审核通过”、consumer `handleAuditPost` 无实质内容审核逻辑（TODO 保留）；但发布前已校验帖内媒体资产全部 `ACTIVE`（在途 `RETRY` 重投等就绪，终态/残缺 `ACK` 丢弃并把帖子回退 `DRAFT` 供作者修复后重新发布），校验通过即流转 `PUBLISHED`；待审核链路完善后补。
+**文本审核已接入腾讯云内容安全**（[packages/cms](../../packages/cms/cms.md)，TMS）：consumer `handleAuditPost` 对 `title+full_text` 一次送审；`Suggestion=Block/Review`（无复审后台，Review 从严拒绝）→ 回退 `DRAFT` + 写 `metadata.audit` 失败提示；审核服务不可用 → 窗口内 `RETRY` 重投、耗尽回退 `DRAFT`（reason=`audit_unavailable`），**绝不静默放行未审内容**。回退前已校验帖内媒体资产全部 `ACTIVE`（在途 `RETRY` 重投等就绪；终态/残缺回退 `DRAFT`，reason=`media_unavailable`，**图片审核拒绝（资产 `BANNED`）细分 reason=`media_banned`**）。
+
+图片审核在上传时完成（media 链路 AUDITING 段 IMS 送审，见 [media.md](../media/media.md)）：`PublishDraft` 不做“图片审核通过”同步预检，异步 `handleAuditPost` 的媒体就绪校验是权威闸门（拒绝 → 回 `DRAFT` + 提示闭环）。
+
+### 发布失败提示（metadata 保留键 `audit`）
+帖子 metadata 中的 `audit` 键为**服务端保留命名空间**（`models.AuditInfoKey`）：发布失败回退 `DRAFT` 时写入失败详情（`reason`/`message`/`label`/`keywords`/`at`/`request_id`），前端作者视角解析后展示提示条。生命周期：
+
+- **写入**：回退 `DRAFT` 唯一出口，reason 分因：`content_rejected`/`review_required`（文本审核）/`audit_unavailable`/`media_unavailable`/`media_banned`（图片审核拒绝）；
+- **清除**：作者编辑草稿（`UpdateDraft`/`UpdateDraftMedias`，视为修复动作）或重新发布（`PublishDraft`，重新送审旧提示过期）；
+- **防伪造/防误删**：用户提交的 metadata 一律剥离 `audit` 键（创建/更新均剥离）。
+
+回退与提示写入在**同一事务内组合已有能力**（`GetMetaData` 读旧值 → `SetPostStatus` 条件流转（`WHERE status=AUDITING` 幂等守卫）→ `UpdateDraftMetaData` 合并写入（仅 DRAFT 生效）），状态与提示原子生效；清除同理（`ClearDraftAuditInfo`：读-删键-写回，`WHERE status=DRAFT` 守卫）。读-改-写安全性：AUDITING 态下草稿编辑被拒，旧 metadata 无并发写窗口。
 
 ### 删帖/封禁消息链路（consumer）
 `DeletePost` 软删（事务内发 `DeletePost` 消息）→ consumer `handleDeletePost` 同事务**物理回收**软删（DELETED 状态）帖子行、其媒体关联与该帖**全部评论行**、**全部点赞/收藏明细**（任意状态一并清；`comment_count`/`like_count`/`favourite_count` 随帖子行消失无需回收，但明细行必须清理，否则孤儿行会被「我点赞/收藏的帖子」查询命中并指向不存在的帖子），重复投递幂等；`repo.DeletePost` 带 `status=DELETED` 守卫，不会误删未删帖的裸行。**资产计数回收**在同链路闭环：`DeletePostMedias` 先查后删返回被删关联的资产 ID，按槽位同事务写 outbox `deref_media` 消息（media consumer 递减引用计数），删几槽减几槽，重复投递时 0 行命中即不重复减。`BanPost`（软封禁）与发布后的 `PublishPost` 消息目前由 consumer 占位消费（日志留痕 + ACK，对齐 media 侧 `HandlePublishMedia` 模式），下游逻辑（媒体资产处置/通知等）待需求明确后补。
@@ -82,7 +93,8 @@
 - **判态列表**：`ListLikedPostIDs`/`ListFavouritePostIDs` 供前端预取 post_ids 本地判态（赞态近似、藏态精确）；时间游标严格小于边界，同毫秒并列行在页边界可能落页外（与现有列表翻页同口径）。
 
 ### 评论（两级楼中楼）
-- **同步链路**：`CreateComment`/`ReplyComment` 的内容校验（`utils.ValidateComment`，≤500 rune）+ 审核（`auditComment` 占位，直接放行）+ 状态裁决均在请求内同步完成，不走 outbox 异步审核（与帖子发布审核链路不同），写入即可见；后续接内容审核服务时原地替换 `auditComment` 即可。
+- **同步链路**：`CreateComment`/`ReplyComment` 的内容校验（`utils.ValidateComment`，≤500 rune）+ 审核（`auditComment`，腾讯云 TMS 同步调用）+ 状态裁决均在请求内同步完成，不走 outbox 异步审核（与帖子发布审核链路不同），写入即可见。
+- **评论审核失败口径**：`Block/Review` → `ContentRejected`（1308）不写入；审核服务不可用 → **fail-open 放行** + ERROR 告警（含内容摘要/DataID）便于事后补审（评论可用性优先）。
 - **层级口径**：一级评论落库 `root_id=0`（哨兵，proto 层转为自身 id），回复 `root_id=楼层 id`、`parent_id=被回复评论`（回复的回复平级挂同一楼，`reply_to_user_id` 供 @展示）；楼内回复由 `reply_count`（同事务维护）判断有无，展开才拉 `ListReplies`（前端无 N+1 轮询）。
 - **计数强一致**：`comment_count` = 一级 + 回复总条数（明细为准，同事务条件增减，减法防负）；删评按**实际删除行数**（条件软删 `RowsAffected`）回收计数，重复删 0 行命中即幂等。
 - **删楼与发回复的竞态**：共用楼层单行锁（`LockCommentForUpdate`，锁序恒为单行无死锁面）：发回复锁内断言楼层 NORMAL 防向已删楼插孤儿回复；删楼锁内重读防重复减计数。

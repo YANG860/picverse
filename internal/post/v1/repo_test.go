@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -1215,4 +1216,49 @@ func TestDeletePostComments(t *testing.T) {
 	assert.Zero(t, cnt, "该帖评论物理清空")
 	require.NoError(t, db.Model(&models.PostComment{}).Where("post_id = ?", postID2).Count(&cnt).Error)
 	assert.Equal(t, int64(1), cnt, "他帖评论不受影响")
+}
+
+// TestGetMetaData 元数据独立读取：存在返回 meta_data（列裁剪轻查），不存在 ok=false
+func TestGetMetaData(t *testing.T) {
+	repo, db := newRepo(t)
+	ctx := context.Background()
+
+	t.Run("存在：返回元数据", func(t *testing.T) {
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_DRAFT, 1000)
+
+		ok, meta, err := repo.GetMetaData(ctx, postID1)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "v", meta["k"])
+	})
+
+	t.Run("不存在：ok=false", func(t *testing.T) {
+		ok, meta, err := repo.GetMetaData(ctx, 999999)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Nil(t, meta)
+	})
+
+	t.Run("事务内读-改-写组合：与 UpdateDraftMetaData 串联回读一致", func(t *testing.T) {
+		seedPost(t, db, postID2, authorID1, postv1.PostStatus_POST_STATUS_DRAFT, 1000)
+
+		require.NoError(t, repo.Transaction(func(tx PostRepository) error {
+			ok, meta, err := tx.GetMetaData(ctx, postID2)
+			if err != nil {
+				return err
+			}
+			require.True(t, ok)
+			merged := datatypes.JSONMap{}
+			maps.Copy(merged, meta)
+			merged["added"] = "x"
+			_, err = tx.UpdateDraftMetaData(ctx, postID2, merged)
+			return err
+		}))
+
+		ok, meta, err := repo.GetMetaData(ctx, postID2)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, "v", meta["k"], "用户键保留")
+		assert.Equal(t, "x", meta["added"])
+	})
 }

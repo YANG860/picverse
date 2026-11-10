@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	commonv1 "rednote/gen/go/common/v1"
 	postv1 "rednote/gen/go/post/v1"
 	media "rednote/internal/media/models"
 
 	post "rednote/internal/post/models"
+	"rednote/packages/cms"
 	"rednote/packages/defaults"
 	"rednote/packages/errmsg"
+	"rednote/packages/logger"
 	"rednote/packages/mq"
 	"rednote/packages/utils"
 
@@ -33,6 +36,8 @@ var (
 	errNotAuthor = errors.New("user is not the author of the post")
 	// errNotEditable 更新目标帖子不可编辑（非 DRAFT）
 	errNotEditable = errors.New("post: not editable")
+	// errNotAudited 内容审核拒绝（TMS Suggestion=Block/Review），映射 errmsg.ContentRejected
+	errNotAudited = errors.New("post: content rejected by moderation")
 )
 
 // PostUsecase 帖子业务逻辑接口
@@ -107,17 +112,21 @@ type PostUsecase interface {
 
 // PostUsecaseImpl 帖子业务逻辑实现
 type PostUsecaseImpl struct {
-	Repo PostRepository
-	MQ   mq.MQClient
+	Repo    PostRepository
+	MQ      mq.MQClient
+	Auditor cms.TextModerator
+	log     *slog.Logger
 }
 
 var _ PostUsecase = (*PostUsecaseImpl)(nil)
 
 // NewPostUsecase 创建 PostUsecase 实例
-func NewPostUsecase(repo PostRepository, mqClient mq.MQClient) *PostUsecaseImpl {
+func NewPostUsecase(repo PostRepository, mqClient mq.MQClient, auditor cms.TextModerator, lf logger.LoggerFactory) *PostUsecaseImpl {
 	return &PostUsecaseImpl{
-		Repo: repo,
-		MQ:   mqClient,
+		Repo:    repo,
+		MQ:      mqClient,
+		Auditor: auditor,
+		log:     lf.GetLoggerOf("post.biz"),
 	}
 }
 
@@ -137,11 +146,13 @@ func (u *PostUsecaseImpl) CreateDraft(ctx context.Context, req *postv1.CreateDra
 		return &postv1.CreateDraftResponse{Fail: true, Err: errmsg.InvalidContent}, nil
 	}
 
-	// metadata 可选：空值等价于 {}（空对象），仅非法 JSON 才拒绝
+	// metadata 可选：空值等价于 {}（空对象），仅非法 JSON 才拒绝；
+	// 服务端保留键 audit（发布失败提示）一律剥离：防伪造提示
 	metadata, err := utils.UnmarshalJSON([]byte(req.GetMetadata().GetPayload()))
 	if err != nil {
 		return &postv1.CreateDraftResponse{Fail: true, Err: errmsg.InvalidArgument}, nil
 	}
+	delete(metadata, post.AuditInfoKey)
 
 	// 媒体列表必填：所有帖子至少有一个封面图（首张即封面）
 	if len(req.GetMedias()) == 0 {
@@ -220,11 +231,14 @@ func (u *PostUsecaseImpl) UpdateDraft(ctx context.Context, req *postv1.UpdateDra
 
 	var metadata datatypes.JSONMap
 	if updateMetadata {
-		// metadata 可选：空值等价于 {}（空对象），仅非法 JSON 才拒绝
+		// metadata 可选：空值等价于 {}（空对象），仅非法 JSON 才拒绝；
+		// 服务端保留键 audit（发布失败提示）一律剥离：防伪造/防误删服务端记录，
+		// 全量替换语义下旧提示随本次写入自然清除
 		metadata, err = utils.UnmarshalJSON([]byte(req.GetMetadata().GetPayload()))
 		if err != nil {
 			return &postv1.UpdateDraftResponse{Fail: true, Err: errmsg.InvalidArgument}, nil
 		}
+		delete(metadata, post.AuditInfoKey)
 	}
 
 	var updated *post.PostDetail
@@ -267,6 +281,12 @@ func (u *PostUsecaseImpl) UpdateDraft(ctx context.Context, req *postv1.UpdateDra
 			if _, err := repo.UpdateDraftMetaData(ctx, postID.Int64(), metadata); err != nil {
 				return err
 			}
+		}
+
+		// 编辑即清提示：作者修改草稿视为修复动作，发布失败提示（metadata.audit）必须过期；
+		// updateMetadata 时全量替换已自然移除，此处幂等覆盖两种编辑形态
+		if _, err := repo.ClearDraftAuditInfo(ctx, postID.Int64()); err != nil {
+			return err
 		}
 
 		// 同事务回读完整帖子（含未在本接口修改的统计与状态，medias 按展示顺序）
@@ -370,6 +390,11 @@ func (u *PostUsecaseImpl) UpdateDraftMedias(ctx context.Context, req *postv1.Upd
 			return err
 		}
 
+		// 编辑即清提示：更换媒体视为修复动作，发布失败提示（metadata.audit）必须过期
+		if _, err := repo.ClearDraftAuditInfo(ctx, postID.Int64()); err != nil {
+			return err
+		}
+
 		// 同事务回读完整帖子（含未在本接口修改的统计与状态，medias 按展示顺序）
 		posts, err := repo.GetPosts(ctx, []int64{postID.Int64()})
 		if err != nil {
@@ -449,6 +474,12 @@ func (u *PostUsecaseImpl) PublishDraft(ctx context.Context, req *postv1.PublishD
 		}
 		if status != postv1.PostStatus_POST_STATUS_DRAFT {
 			return errNotEditable
+		}
+
+		// 清除发布失败提示：重新送审旧提示必须过期。放在守卫流转前——
+		// 并发流转导致下面 SetPostStatus 未命中时整个事务回滚，本次清除一并撤销
+		if _, err := repo.ClearDraftAuditInfo(ctx, postID.Int64()); err != nil {
+			return err
 		}
 
 		// 条件更新（WHERE status=DRAFT）是原子守卫：预检 GetPostStatus 无锁，
@@ -912,12 +943,42 @@ func interactionStat(ctx context.Context, repo PostRepository, postID int64) (*p
 	return stats[0], nil
 }
 
-// auditComment 评论内容同步审核（占位：当前直接放行，对齐 posts 审核占位口径）。
-// 口径：评论不走 outbox 异步审核链路，创建/回复请求内同步完成校验 + 审核，写入即可见（无 AUDITING 态）；
-// 后续接入内容审核服务时原地替换本函数即可，不改调用方
-func auditComment(content string) error {
-	// TODO: 接入内容审核服务后在此同步调用，拒绝时返回 errNotAudited 类错误
+// auditComment 评论内容同步审核（腾讯云内容安全 TMS，见 packages/cms）。
+// 口径：评论不走 outbox 异步审核链路，创建/回复请求内同步完成校验 + 审核，写入即可见（无 AUDITING 态）。
+// 返回契约：nil = 放行（含 fail-open），errNotAudited = 审核拒绝（Block/Review，映射 errmsg.ContentRejected）；
+// 失败策略：审核服务不可用/送审异常时 fail-open 放行 + ERROR 告警（含内容摘要/DataID），事后可按日志补审
+func (u *PostUsecaseImpl) auditComment(ctx context.Context, content, dataID string) error {
+	res, err := u.Auditor.ModerateText(ctx, content, cms.AuditOpts{DataID: dataID})
+	if err != nil {
+		// fail-open：审核服务故障不阻塞评论功能（可用性优先）；ERROR 告警留痕便于事后补审
+		u.log.Error("comment moderation failed, allow by fail-open",
+			"data_id", dataID,
+			"content", truncateRunes(content, 64),
+			"error", err,
+		)
+		return nil
+	}
+	if !res.Allowed() {
+		u.log.Warn("comment rejected by moderation",
+			"data_id", dataID,
+			"suggestion", string(res.Suggestion),
+			"label", res.Label,
+			"sub_label", res.SubLabel,
+			"keywords", res.Keywords,
+			"request_id", res.RequestID,
+		)
+		return errNotAudited
+	}
 	return nil
+}
+
+// truncateRunes 截断字符串到 max 个 rune（日志摘要用，防超长内容刷日志）
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 // LikePost 点赞（幂等：重复点赞返回成功且不重复计数；明细为准 + 同事务条件计数，强一致）
@@ -1168,12 +1229,12 @@ func (u *PostUsecaseImpl) CreateComment(ctx context.Context, req *postv1.CreateC
 		return &postv1.CreateCommentResponse{Fail: true, Err: errmsg.InvalidID}, nil
 	}
 
-	// 同步链路：格式校验 + 内容审核（占位）在请求内完成，不走 outbox 异步审核
+	// 同步链路：格式校验 + 内容审核在请求内完成，不走 outbox 异步审核
 	if !utils.ValidateComment(req.GetContent()) {
 		return &postv1.CreateCommentResponse{Fail: true, Err: errmsg.InvalidComment}, nil
 	}
-	if err := auditComment(req.GetContent()); err != nil {
-		return &postv1.CreateCommentResponse{Fail: true, Err: errmsg.InvalidComment}, nil
+	if err := u.auditComment(ctx, req.GetContent(), fmt.Sprintf("comment-%s", req.GetPostId())); err != nil {
+		return &postv1.CreateCommentResponse{Fail: true, Err: errmsg.ContentRejected}, nil
 	}
 
 	comment := &post.PostComment{
@@ -1230,8 +1291,8 @@ func (u *PostUsecaseImpl) ReplyComment(ctx context.Context, req *postv1.ReplyCom
 	if !utils.ValidateComment(req.GetContent()) {
 		return &postv1.ReplyCommentResponse{Fail: true, Err: errmsg.InvalidComment}, nil
 	}
-	if err := auditComment(req.GetContent()); err != nil {
-		return &postv1.ReplyCommentResponse{Fail: true, Err: errmsg.InvalidComment}, nil
+	if err := u.auditComment(ctx, req.GetContent(), fmt.Sprintf("comment-%s", req.GetPostId())); err != nil {
+		return &postv1.ReplyCommentResponse{Fail: true, Err: errmsg.ContentRejected}, nil
 	}
 
 	comment := &post.PostComment{

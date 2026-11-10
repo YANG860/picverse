@@ -25,6 +25,7 @@ import (
 	v1_3 "rednote/internal/post/v1"
 	v1_7 "rednote/internal/user/v1"
 	"rednote/packages/cache"
+	"rednote/packages/cms"
 	"rednote/packages/db"
 	"rednote/packages/jwt"
 	"rednote/packages/logger"
@@ -45,7 +46,8 @@ func InitializeConsumer(cfg *config.Config) (*consumer.MediaConsumer, func()) {
 	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
 	mediaRepoImpl := v1.NewMediaRepo(gormDB)
 	processedMessageRepoImpl := v1_2.NewProcessedMessageRepo(gormDB)
-	mediaConsumer := consumer.NewMediaConsumer(jetStreamClient, minioClient, loggerFactoryImpl, cfg, mediaRepoImpl, processedMessageRepoImpl)
+	imageModerator := cms.NewImageModerator(cfg, loggerFactoryImpl)
+	mediaConsumer := consumer.NewMediaConsumer(jetStreamClient, minioClient, loggerFactoryImpl, cfg, mediaRepoImpl, processedMessageRepoImpl, imageModerator)
 	return mediaConsumer, func() {
 		cleanup3()
 		cleanup2()
@@ -65,7 +67,8 @@ func InitializePostConsumer(cfg *config.Config) (*consumer.PostConsumer, func())
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
 	cachedPostRepo := v1_3.NewCachedPostRepo(postRepoImpl, postEntityCacheImpl, cfg, loggerFactoryImpl)
-	postConsumer := consumer.NewPostConsumer(jetStreamClient, loggerFactoryImpl, cfg, mediaServiceClient, cachedPostRepo)
+	textModerator := cms.NewTextModerator(cfg, loggerFactoryImpl)
+	postConsumer := consumer.NewPostConsumer(jetStreamClient, loggerFactoryImpl, cfg, mediaServiceClient, cachedPostRepo, textModerator)
 	return postConsumer, func() {
 		cleanup4()
 		cleanup3()
@@ -228,7 +231,8 @@ func InitializePostServiceHandler(cfg *config.Config) (postv1connect.PostService
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
 	cachedPostRepo := v1_3.NewCachedPostRepo(postRepoImpl, postEntityCacheImpl, cfg, loggerFactoryImpl)
 	jetStreamClient, cleanup4 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
-	postUsecaseImpl := v1_3.NewPostUsecase(cachedPostRepo, jetStreamClient)
+	textModerator := cms.NewTextModerator(cfg, loggerFactoryImpl)
+	postUsecaseImpl := v1_3.NewPostUsecase(cachedPostRepo, jetStreamClient, textModerator, loggerFactoryImpl)
 	postServiceHandler := v1_3.NewPostServiceHandler(gormDB, loggerFactoryImpl, postUsecaseImpl, cachedPostRepo)
 	return postServiceHandler, func() {
 		cleanup4()
@@ -294,7 +298,7 @@ var Services = wire.NewSet(v1.NewMediaServiceHandler, wire.Bind(new(mediav1conne
 
 var Usecases = wire.NewSet(v1.NewMediaUsecase, wire.Bind(new(v1.MediaUsecase), new(*v1.MediaUsecaseImpl)), v1_5.NewAuthUsecaseImpl, wire.Bind(new(v1_5.AuthUsecase), new(*v1_5.AuthUsecaseImpl)), v1_3.NewPostUsecase, wire.Bind(new(v1_3.PostUsecase), new(*v1_3.PostUsecaseImpl)), v1_7.NewUserUsecase, wire.Bind(new(v1_7.UserUsecase), new(*v1_7.UserUsecaseImpl)))
 
-var Middlewares = wire.NewSet(cache.NewCache, cache.NewUserEntityCache, wire.Bind(new(cache.UserEntityCache), new(*cache.UserEntityCacheImpl)), cache.NewPostEntityCache, wire.Bind(new(cache.PostEntityCache), new(*cache.PostEntityCacheImpl)), cache.NewAuthorTimelineCache, wire.Bind(new(cache.AuthorTimelineCache), new(*cache.AuthorTimelineCacheImpl)), cache.NewHotPoolCache, cache.NewSeenCache, db.NewPG, mq.NewJetStreamClient, wire.Bind(new(mq.MQClient), new(*mq.JetStreamClient)), logger.NewLoggerFactory, wire.Bind(new(logger.LoggerFactory), new(*logger.LoggerFactoryImpl)), oss.NewClient, wire.Bind(new(oss.S3Repo), new(*oss.MinioClient)), meili.NewClient, wire.Bind(new(meili.MeiliRepo), new(*meili.MeiliClient)))
+var Middlewares = wire.NewSet(cache.NewCache, cache.NewUserEntityCache, wire.Bind(new(cache.UserEntityCache), new(*cache.UserEntityCacheImpl)), cache.NewPostEntityCache, wire.Bind(new(cache.PostEntityCache), new(*cache.PostEntityCacheImpl)), cache.NewAuthorTimelineCache, wire.Bind(new(cache.AuthorTimelineCache), new(*cache.AuthorTimelineCacheImpl)), cache.NewHotPoolCache, cache.NewSeenCache, db.NewPG, mq.NewJetStreamClient, wire.Bind(new(mq.MQClient), new(*mq.JetStreamClient)), logger.NewLoggerFactory, wire.Bind(new(logger.LoggerFactory), new(*logger.LoggerFactoryImpl)), oss.NewClient, wire.Bind(new(oss.S3Repo), new(*oss.MinioClient)), meili.NewClient, wire.Bind(new(meili.MeiliRepo), new(*meili.MeiliClient)), cms.NewTextModerator, cms.NewImageModerator)
 
 var Utils = wire.NewSet(jwt.NewManager, wire.Bind(new(jwt.Manager), new(*jwt.ManagerImpl)), jwt.NewServerInterceptor)
 

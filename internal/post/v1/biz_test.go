@@ -3,18 +3,22 @@ package v1
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"rednote/config"
 	commonv1 "rednote/gen/go/common/v1"
 	mediav1 "rednote/gen/go/media/v1"
 	postv1 "rednote/gen/go/post/v1"
 	common "rednote/internal/common/models"
 	models "rednote/internal/post/models"
+	"rednote/packages/cms"
 	"rednote/packages/defaults"
 	"rednote/packages/errmsg"
+	"rednote/packages/logger"
 	"rednote/test/testdb"
 	"rednote/test/testmq"
 	"rednote/test/testsnowflake"
@@ -28,14 +32,39 @@ import (
 	"gorm.io/gorm"
 )
 
-// newUsecase 构造 biz 层测试环境：真实 repo + testdb 克隆库 + testmq 内存模拟。
+// fakeModerator cms.TextModerator 测试桩：返回预设结果/错误并记录送审内容；
+// 默认（零值）放行。用例内替换 `uc.Auditor = &fakeModerator{...}` 注入
+type fakeModerator struct {
+	res     *cms.Result
+	modErr  error
+	gotText []string
+	gotIDs  []string
+}
+
+func (f *fakeModerator) ModerateText(_ context.Context, text string, opts cms.AuditOpts) (*cms.Result, error) {
+	f.gotText = append(f.gotText, text)
+	f.gotIDs = append(f.gotIDs, opts.DataID)
+	if f.modErr != nil {
+		return nil, f.modErr
+	}
+	if f.res == nil {
+		return &cms.Result{Suggestion: cms.SuggestionPass, Label: "Normal"}, nil
+	}
+	return f.res, nil
+}
+
+// newUsecase 构造 biz 层测试环境：真实 repo + testdb 克隆库 + testmq 内存模拟 + 默认放行审核器。
 // seedPost / seedPostMedia / newMediaFile 复用 repo_test.go 中的同包 helper。
 func newUsecase(t *testing.T) (*PostUsecaseImpl, *gorm.DB, *testmq.Client) {
 	t.Helper()
 	testsnowflake.InitTestSnoflake(4)
 	db := testdb.Setup(t)
 	mqc := testmq.New()
-	return NewPostUsecase(NewPostRepo(db), mqc), db, mqc
+	lf, cleanup := logger.NewLoggerFactory(&config.Config{
+		Logger: config.LoggerConfig{File: true, Out: filepath.Join(t.TempDir(), "biz-test.log")},
+	})
+	t.Cleanup(cleanup)
+	return NewPostUsecase(NewPostRepo(db), mqc, &fakeModerator{}, lf), db, mqc
 }
 
 // mediaProto 构造完整媒体 proto（写入口入参）
@@ -1678,4 +1707,205 @@ func TestCommentList(t *testing.T) {
 	badR, err = u.ListReplies(ctx, &postv1.ListRepliesRequest{RootId: "9731"})
 	require.NoError(t, err)
 	assert.Equal(t, errmsg.NotFound, badR.GetErr(), "帖子非 PUBLISHED → NotFound")
+}
+
+// TestPostUsecase_CommentAudit 评论同步审核：Block/Review 拒绝（ContentRejected，不写入）；
+// 审核服务不可用 fail-open 放行（评论可用性优先，ERROR 留痕待人工补审）
+func TestPostUsecase_CommentAudit(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("审核拒绝（Block）：ContentRejected 且不写入", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+		mod := &fakeModerator{res: &cms.Result{Suggestion: cms.SuggestionBlock, Label: "Abuse", RequestID: "req-1"}}
+		u.Auditor = mod
+
+		resp, err := u.CreateComment(ctx, &postv1.CreateCommentRequest{Uid: "6001", PostId: "2001", Content: "违规内容"})
+		require.NoError(t, err)
+		assert.True(t, resp.GetFail())
+		assert.Equal(t, errmsg.ContentRejected, resp.GetErr())
+		assert.Equal(t, []string{"违规内容"}, mod.gotText, "原文送审")
+		assert.Equal(t, []string{"comment-2001"}, mod.gotIDs, "DataID 可回溯")
+
+		var count int64
+		require.NoError(t, db.Model(&models.PostComment{}).Count(&count).Error)
+		assert.Zero(t, count, "拒绝不得写入评论")
+	})
+
+	t.Run("审核建议人工复审（Review）：从严拒绝", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+		u.Auditor = &fakeModerator{res: &cms.Result{Suggestion: cms.SuggestionReview}}
+
+		resp, err := u.CreateComment(ctx, &postv1.CreateCommentRequest{Uid: "6001", PostId: "2001", Content: "可疑内容"})
+		require.NoError(t, err)
+		assert.True(t, resp.GetFail())
+		assert.Equal(t, errmsg.ContentRejected, resp.GetErr())
+
+		var count int64
+		require.NoError(t, db.Model(&models.PostComment{}).Count(&count).Error)
+		assert.Zero(t, count)
+	})
+
+	t.Run("审核服务不可用：fail-open 放行写入", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+		u.Auditor = &fakeModerator{modErr: errors.New("tms down")}
+
+		resp, err := u.CreateComment(ctx, &postv1.CreateCommentRequest{Uid: "6001", PostId: "2001", Content: "正常内容"})
+		require.NoError(t, err)
+		assert.False(t, resp.GetFail(), "fail-open：审核服务故障不阻塞评论")
+
+		var count int64
+		require.NoError(t, db.Model(&models.PostComment{}).Count(&count).Error)
+		assert.Equal(t, int64(1), count, "评论照常写入")
+	})
+
+	t.Run("审核通过：放行写入", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+
+		resp, err := u.CreateComment(ctx, &postv1.CreateCommentRequest{Uid: "6001", PostId: "2001", Content: "正常内容"})
+		require.NoError(t, err)
+		assert.False(t, resp.GetFail())
+
+		var count int64
+		require.NoError(t, db.Model(&models.PostComment{}).Count(&count).Error)
+		assert.Equal(t, int64(1), count)
+	})
+
+	t.Run("回复拒绝同样返回 ContentRejected", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+
+		// 先造一个合法楼层（默认放行）
+		created, err := u.CreateComment(ctx, &postv1.CreateCommentRequest{Uid: "6001", PostId: "2001", Content: "楼层"})
+		require.NoError(t, err)
+		require.False(t, created.GetFail())
+
+		u.Auditor = &fakeModerator{res: &cms.Result{Suggestion: cms.SuggestionBlock}}
+		resp, err := u.ReplyComment(ctx, &postv1.ReplyCommentRequest{
+			Uid: "6002", PostId: "2001", ParentId: created.GetComment().GetCommentId(), Content: "违规回复",
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.GetFail())
+		assert.Equal(t, errmsg.ContentRejected, resp.GetErr())
+	})
+}
+
+// TestPostUsecase_AuditInfoMetadata metadata 保留键 audit（发布失败提示）生命周期：
+// 用户提交一律剥离（防伪造/防误删），编辑草稿/重新发布即清除
+func TestPostUsecase_AuditInfoMetadata(t *testing.T) {
+	ctx := context.Background()
+	uid := strconv.FormatInt(authorID1, 10)
+	postID := strconv.FormatInt(postID1, 10)
+
+	// seedAuditPost 造一条带发布失败提示的草稿
+	seedAuditPost := func(t *testing.T, db *gorm.DB) {
+		t.Helper()
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_DRAFT, 1000)
+		require.NoError(t, db.Model(&models.PostDetail{}).Where("id = ?", postID1).
+			Update("meta_data", datatypes.JSONMap{
+				"k":                 "v",
+				models.AuditInfoKey: map[string]any{"reason": "content_rejected", "message": "旧提示"},
+			}).Error)
+	}
+
+	readMeta := func(t *testing.T, db *gorm.DB) datatypes.JSONMap {
+		t.Helper()
+		var got models.PostDetail
+		require.NoError(t, db.First(&got, postID1).Error)
+		return got.MetaData
+	}
+
+	t.Run("创建草稿：用户伪造的 audit 键被剥离", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		resp, err := u.CreateDraft(ctx, &postv1.CreateDraftRequest{
+			Uid: uid, Title: "标题", FullText: "正文",
+			Metadata: &commonv1.JsonStr{Payload: `{"k":"v","audit":{"reason":"content_rejected","message":"伪造提示"}}`},
+			Medias:   []*mediav1.MediaFile{mediaProto(101, 6001)},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.GetFail())
+
+		var got models.PostDetail
+		require.NoError(t, db.First(&got, mustParseID(t, resp.GetDraft().GetPostId())).Error)
+		assert.Equal(t, "v", got.MetaData["k"], "用户键保留")
+		_, ok := got.MetaData[models.AuditInfoKey]
+		assert.False(t, ok, "服务端保留键不得由用户写入")
+	})
+
+	t.Run("更新草稿 metadata：伪造 audit 键被剥离（全量替换自然清除旧提示）", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedAuditPost(t, db)
+
+		resp, err := u.UpdateDraft(ctx, &postv1.UpdateDraftRequest{
+			Uid: uid, PostId: postID,
+			Metadata: &commonv1.JsonStr{Payload: `{"k":"new","audit":{"reason":"content_rejected","message":"伪造"}}`},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.GetFail())
+
+		meta := readMeta(t, db)
+		assert.Equal(t, "new", meta["k"])
+		_, ok := meta[models.AuditInfoKey]
+		assert.False(t, ok, "伪造键剥离且旧提示随全量替换清除")
+	})
+
+	t.Run("更新草稿标题（不动 metadata）：旧提示清除（编辑即清提示）", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedAuditPost(t, db)
+
+		resp, err := u.UpdateDraft(ctx, &postv1.UpdateDraftRequest{
+			Uid: uid, PostId: postID, Title: wrapperspb.String("新标题"),
+		})
+		require.NoError(t, err)
+		require.False(t, resp.GetFail())
+
+		meta := readMeta(t, db)
+		assert.Equal(t, "v", meta["k"], "用户键保留")
+		_, ok := meta[models.AuditInfoKey]
+		assert.False(t, ok, "编辑视为修复动作，旧提示必须过期")
+	})
+
+	t.Run("更新草稿媒体：旧提示清除", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedAuditPost(t, db)
+
+		resp, err := u.UpdateDraftMedias(ctx, &postv1.UpdateDraftMediasRequest{
+			Uid: uid, PostId: postID, Medias: []*mediav1.MediaFile{mediaProto(101, 6001)},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.GetFail())
+
+		_, ok := readMeta(t, db)[models.AuditInfoKey]
+		assert.False(t, ok, "编辑媒体视为修复动作，旧提示必须过期")
+	})
+
+	t.Run("重新发布：清提示 + DRAFT→AUDITING", func(t *testing.T) {
+		u, db, mqc := newUsecase(t)
+		seedAuditPost(t, db)
+
+		resp, err := u.PublishDraft(ctx, &postv1.PublishDraftRequest{Uid: uid, PostId: postID})
+		require.NoError(t, err)
+		require.False(t, resp.GetFail())
+
+		var got models.PostDetail
+		require.NoError(t, db.First(&got, postID1).Error)
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_AUDITING, got.Status)
+		assert.Equal(t, "v", got.MetaData["k"], "用户键保留")
+		_, ok := got.MetaData[models.AuditInfoKey]
+		assert.False(t, ok, "重新送审旧提示必须过期")
+		require.Equal(t, 1, mqc.Count(), "发审核消息")
+	})
+
+	t.Run("发布流转失败（非草稿）：提示保留不动", func(t *testing.T) {
+		u, db, _ := newUsecase(t)
+		seedPost(t, db, postID1, authorID1, postv1.PostStatus_POST_STATUS_PUBLISHED, 1000)
+
+		resp, err := u.PublishDraft(ctx, &postv1.PublishDraftRequest{Uid: uid, PostId: postID})
+		require.NoError(t, err)
+		assert.True(t, resp.GetFail())
+		assert.Equal(t, errmsg.NotEditable, resp.GetErr())
+	})
 }

@@ -25,6 +25,7 @@ import (
 	postv1 "rednote/internal/post/v1"
 	userv1 "rednote/internal/user/v1"
 	"rednote/packages/cache"
+	"rednote/packages/cms"
 	"rednote/packages/db"
 	"rednote/packages/jwt"
 	"rednote/packages/logger"
@@ -109,6 +110,10 @@ var Middlewares = wire.NewSet(
 
 	meili.NewClient,
 	wire.Bind(new(meili.MeiliRepo), new(*meili.MeiliClient)),
+
+	// 内容审核器（Enabled=false 注入 Noop）：接口返回，无需 bind
+	cms.NewTextModerator,
+	cms.NewImageModerator,
 )
 
 var Utils = wire.NewSet(

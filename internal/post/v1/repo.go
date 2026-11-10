@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	postv1 "rednote/gen/go/post/v1"
 	"rednote/gen/query"
@@ -33,6 +34,11 @@ type PostRepository interface {
 	DeletePost(ctx context.Context, authorID, postID int64) (gen.ResultInfo, error)
 	// SetPostStatus 流转帖子状态（条件更新，from 为当前状态）
 	SetPostStatus(ctx context.Context, postID int64, from, to postv1.PostStatus) (gen.ResultInfo, error)
+	// GetMetaData 获取帖子元数据（列裁剪：仅 meta_data 列）；ok 为 false 表示帖子不存在
+	GetMetaData(ctx context.Context, postID int64) (bool, datatypes.JSONMap, error)
+	// ClearDraftAuditInfo 清除草稿的发布失败提示（metadata.audit 保留键；仅 DRAFT 状态生效）：
+	// 作者编辑草稿/重新发布时旧提示必须过期
+	ClearDraftAuditInfo(ctx context.Context, postID int64) (gen.ResultInfo, error)
 	// LockDraftForUpdate 对草稿行加行锁并原子校验“存在且仍为 DRAFT”；ok 为 false 表示不存在或已非 DRAFT
 	LockDraftForUpdate(ctx context.Context, postID int64) (bool, error)
 	// UpdateDraftTitle 更新草稿标题（仅 DRAFT 状态的帖子生效）
@@ -209,6 +215,48 @@ func (r *PostRepoImpl) SetPostStatus(ctx context.Context, postID int64, from, to
 			r.q.PostDetail.Status, int32(to),
 		)
 	return info, err
+}
+
+// GetMetaData 获取帖子元数据（列裁剪：仅 meta_data 列）；ok 为 false 表示帖子不存在。
+// 供“读-改-写”组合（事务内取权威旧值后改写，如发布失败提示写入）使用
+func (r *PostRepoImpl) GetMetaData(ctx context.Context, postID int64) (bool, datatypes.JSONMap, error) {
+	rows, err := r.q.PostDetail.WithContext(ctx).
+		Where(r.q.PostDetail.ID.Eq(postID)).
+		Select(r.q.PostDetail.MetaData).
+		Find()
+	if err != nil {
+		return false, nil, err
+	}
+	if len(rows) == 0 {
+		return false, nil, nil
+	}
+	return true, rows[0].MetaData, nil
+}
+
+// ClearDraftAuditInfo 清除草稿的发布失败提示（metadata.audit 保留键）：读旧 metadata 删键后整列写回
+// （保留用户键）；WHERE 带 status = DRAFT 守卫，非草稿不被修改。无 audit 键时跳过写入（RowsAffected=0）
+func (r *PostRepoImpl) ClearDraftAuditInfo(ctx context.Context, postID int64) (gen.ResultInfo, error) {
+	ok, meta, err := r.GetMetaData(ctx, postID)
+	if err != nil {
+		return gen.ResultInfo{}, err
+	}
+	if !ok {
+		return gen.ResultInfo{}, nil
+	}
+
+	if _, ok := meta[models.AuditInfoKey]; !ok {
+		return gen.ResultInfo{}, nil
+	}
+	cleaned := datatypes.JSONMap{}
+	maps.Copy(cleaned, meta)
+	delete(cleaned, models.AuditInfoKey)
+
+	return r.q.PostDetail.WithContext(ctx).
+		Where(
+			r.q.PostDetail.ID.Eq(postID),
+			r.q.PostDetail.Status.Eq(int32(postv1.PostStatus_POST_STATUS_DRAFT)),
+		).
+		Update(r.q.PostDetail.MetaData, cleaned)
 }
 
 // LockDraftForUpdate 对草稿行加行锁（SELECT ... FOR UPDATE）并原子校验“存在且仍为 DRAFT”；
