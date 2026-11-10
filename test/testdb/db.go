@@ -439,15 +439,104 @@ func MigrateDB(db *gorm.DB) error {
 }
 
 // splitStatements 按分号拆分 SQL，并丢弃仅含注释/空白的片段。
+// 扫描器感知引号/注释/美元引用（$tag$...$tag$）：函数体（如 PL/pgSQL）内的分号不拆分——
+// 否则 CREATE FUNCTION 会被截断在函数体中间（strings.Split 直接踩中）。
 func splitStatements(raw string) []string {
 	var out []string
-	for _, part := range strings.Split(raw, ";") {
-		if strings.TrimSpace(stripComments(part)) == "" {
-			continue
+	var b strings.Builder
+	var dollar string // 非空 = 处于美元引用内（值为定界符，如 $$ / $body$）
+	var inSingle, inDouble, inLineComment, inBlockComment bool
+
+	flush := func() {
+		stmt := strings.TrimSpace(b.String())
+		if strings.TrimSpace(stripComments(stmt)) != "" {
+			out = append(out, stmt)
 		}
-		out = append(out, strings.TrimSpace(part))
+		b.Reset()
 	}
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+
+		// 结构内部：逐字符累积，只认各自的结束符
+		switch {
+		case inLineComment:
+			b.WriteByte(ch)
+			if ch == '\n' {
+				inLineComment = false
+			}
+		case inBlockComment:
+			b.WriteByte(ch)
+			if ch == '*' && i+1 < len(raw) && raw[i+1] == '/' {
+				b.WriteByte(raw[i+1])
+				i++
+				inBlockComment = false
+			}
+		case dollar != "":
+			b.WriteByte(ch)
+			if ch == dollar[0] && strings.HasPrefix(raw[i:], dollar) {
+				b.WriteString(dollar[1:])
+				i += len(dollar) - 1
+				dollar = ""
+			}
+		case inSingle:
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(raw) && raw[i+1] == '\'' { // '' 转义引号
+					b.WriteByte('\'')
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+		case inDouble:
+			b.WriteByte(ch)
+			if ch == '"' {
+				inDouble = false
+			}
+		default:
+			// 顶层：识别各结构起点与语句分隔符
+			switch {
+			case ch == '-' && i+1 < len(raw) && raw[i+1] == '-':
+				b.WriteByte(ch)
+				inLineComment = true
+			case ch == '/' && i+1 < len(raw) && raw[i+1] == '*':
+				b.WriteByte(ch)
+				inBlockComment = true
+			case ch == '$':
+				// 美元定界符 $tag$（tag 为标识符字符，可为空）；不匹配则按普通字符
+				// （如 $1 占位符）处理
+				j := i + 1
+				for j < len(raw) && isIdentChar(raw[j]) {
+					j++
+				}
+				if j < len(raw) && raw[j] == '$' {
+					dollar = raw[i : j+1]
+					b.WriteString(dollar)
+					i = j
+				} else {
+					b.WriteByte(ch)
+				}
+			case ch == '\'':
+				inSingle = true
+				b.WriteByte(ch)
+			case ch == '"':
+				inDouble = true
+				b.WriteByte(ch)
+			case ch == ';':
+				flush()
+			default:
+				b.WriteByte(ch)
+			}
+		}
+	}
+	flush()
 	return out
+}
+
+// isIdentChar 美元引用定界符 tag 的合法字符（对齐 PG 标识符规则的宽松子集）
+func isIdentChar(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // stripComments 去掉行注释，仅用于判断语句是否为空。
