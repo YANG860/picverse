@@ -25,7 +25,7 @@ func newTimeline(c cache.Cache, capacity int, retention time.Duration) cache.Aut
 func TestAuthorTimelineAppendWindow(t *testing.T) {
 	a := newTimeline(testredis.New(), 5000, 30*24*time.Hour)
 	ctx := context.Background()
-	ts := time.Now().Unix()
+	ts := time.Now().UnixMilli()
 
 	// (created_at, post_id)：(ts-100,1)(ts-100,2)(ts,3)——同刻两条验证元组序
 	require.NoError(t, a.Append(ctx, 2001, 1, ts-100))
@@ -58,7 +58,7 @@ func TestAuthorTimelineAppendWindow(t *testing.T) {
 func TestAuthorTimelineWindowMiss(t *testing.T) {
 	a := newTimeline(testredis.New(), 5000, 30*24*time.Hour)
 	ctx := context.Background()
-	ts := time.Now().Unix()
+	ts := time.Now().UnixMilli()
 
 	entries, miss, err := a.Window(ctx, 2001, 0, 0, 10)
 	require.NoError(t, err)
@@ -79,7 +79,7 @@ func TestAuthorTimelineWindowMiss(t *testing.T) {
 func TestAuthorTimelineShortPage(t *testing.T) {
 	a := newTimeline(testredis.New(), 5000, 30*24*time.Hour)
 	ctx := context.Background()
-	ts := time.Now().Unix()
+	ts := time.Now().UnixMilli()
 
 	require.NoError(t, a.Append(ctx, 2001, 1, ts-100))
 	entries, miss, err := a.Window(ctx, 2001, 0, 0, 5)
@@ -89,21 +89,22 @@ func TestAuthorTimelineShortPage(t *testing.T) {
 }
 
 // TestAuthorTimelineTrimByTime 时间截尾：承诺窗口（retention）外的 member 移除，
-// 窗口内全量保留（缓存 = 承诺窗口全量，短取 ⇔ 见底的零回源依据）
+// 窗口内全量保留（缓存 = 承诺窗口全量，短取 ⇔ 见底的零回源依据）。
+// 单位口径：score = created_at = unix 毫秒，cutoff 同为毫秒（与收件箱/游标一致）
 func TestAuthorTimelineTrimByTime(t *testing.T) {
 	a := newTimeline(testredis.New(), 5000, time.Hour) // 窗口 1h
 	ctx := context.Background()
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 
-	require.NoError(t, a.Append(ctx, 2001, 1, now-7200)) // 2h 前：窗口外，截尾即清
-	require.NoError(t, a.Append(ctx, 2001, 2, now-60))
+	require.NoError(t, a.Append(ctx, 2001, 1, now-2*time.Hour.Milliseconds())) // 2h 前：窗口外，截尾即清
+	require.NoError(t, a.Append(ctx, 2001, 2, now-60*time.Second.Milliseconds()))
 	require.NoError(t, a.Append(ctx, 2001, 3, now))
 
 	entries, miss, err := a.Window(ctx, 2001, 0, 0, 10)
 	require.NoError(t, err)
 	require.False(t, miss)
 	require.Equal(t, []cache.TimelineEntry{
-		{PostID: 3, CreatedAt: now}, {PostID: 2, CreatedAt: now - 60},
+		{PostID: 3, CreatedAt: now}, {PostID: 2, CreatedAt: now - 60*time.Second.Milliseconds()},
 	}, entries, "窗口外 member 移除，窗口内全量（无条数截断）")
 }
 
@@ -111,7 +112,7 @@ func TestAuthorTimelineTrimByTime(t *testing.T) {
 func TestAuthorTimelineFuse(t *testing.T) {
 	a := newTimeline(testredis.New(), 3, 30*24*time.Hour) // 保险丝 3，时间窗不触发
 	ctx := context.Background()
-	ts := time.Now().Unix()
+	ts := time.Now().UnixMilli()
 
 	for i := int64(1); i <= 5; i++ {
 		require.NoError(t, a.Append(ctx, 2001, i, ts-1000+i))
@@ -130,11 +131,52 @@ func TestAuthorTimelineNoop(t *testing.T) {
 	a := newTimeline(cache.NewNoop(), 200, 30*24*time.Hour)
 	ctx := context.Background()
 
-	require.NoError(t, a.Append(ctx, 2001, 1, time.Now().Unix()))
+	require.NoError(t, a.Append(ctx, 2001, 1, time.Now().UnixMilli()))
 	entries, miss, err := a.Window(ctx, 2001, 0, 0, 10)
 	require.NoError(t, err)
 	require.True(t, miss)
 	require.Empty(t, entries)
+}
+
+// TestAuthorTimelineBulkAppend 批量追加（晋升回填）：单次原子写入全量成员（防部分写入造洞），
+// 截尾/保险丝/TTL 与 Append 同口径
+func TestAuthorTimelineBulkAppend(t *testing.T) {
+	a := newTimeline(testredis.New(), 3, time.Hour) // 窗口 1h、保险丝 3
+	ctx := context.Background()
+	ts := time.Now().UnixMilli()
+
+	require.NoError(t, a.BulkAppend(ctx, 2001, []cache.TimelineEntry{
+		{PostID: 1, CreatedAt: ts - 2*time.Hour.Milliseconds()}, // 2h 前：窗口外，截尾即清
+		{PostID: 2, CreatedAt: ts - 60},
+		{PostID: 3, CreatedAt: ts},
+		{PostID: 4, CreatedAt: ts - 30},
+		{PostID: 5, CreatedAt: ts - 10},
+	}))
+
+	entries, miss, err := a.Window(ctx, 2001, 0, 0, 10)
+	require.NoError(t, err)
+	require.False(t, miss)
+	require.Equal(t, []cache.TimelineEntry{
+		{PostID: 3, CreatedAt: ts}, {PostID: 5, CreatedAt: ts - 10}, {PostID: 4, CreatedAt: ts - 30},
+	}, entries, "窗口外截尾 + 保险丝保最新 3 条")
+
+	// 空批量 = 无操作（回填无窗口内帖子时的安全退化）
+	require.NoError(t, a.BulkAppend(ctx, 2001, nil))
+}
+
+// TestAuthorTimelineExists key 存在性判据（写侧晋升回填触发判据，与 Window miss 同源）
+func TestAuthorTimelineExists(t *testing.T) {
+	a := newTimeline(testredis.New(), 5000, 30*24*time.Hour)
+	ctx := context.Background()
+
+	ok, err := a.Exists(ctx, 2001)
+	require.NoError(t, err)
+	require.False(t, ok, "未缓存")
+
+	require.NoError(t, a.Append(ctx, 2001, 1, time.Now().UnixMilli()))
+	ok, err = a.Exists(ctx, 2001)
+	require.NoError(t, err)
+	require.True(t, ok, "Append 建 key 后存在")
 }
 
 // TestAuthorTimelineBigVMask 防抖动标识：MarkBigV 设/续 TTL，IsBigV 判定；

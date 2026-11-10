@@ -429,7 +429,7 @@ func TestBatchFlight_EmptyAndDupKeys(t *testing.T) {
 	out, err = bf.Do(bg(), []int{1, 1, 2, 1})
 	require.NoError(t, err)
 	require.Equal(t, map[int]int{1: 10, 2: 20}, out)
-	require.Equal(t, []int{1, 2}, g.callKeys(0), "请求内去重")
+	require.Equal(t, []int{1, 2}, g.callKeys(0), "map 登记天然去重：fetch 不见重复 key")
 
 	canceled, cancel := context.WithCancel(bg())
 	cancel()
@@ -467,4 +467,29 @@ func TestBatchFlight_StressRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// WatchStats：周期上报计数；Close 后退出（至多补一次已在途的上报）
+func TestBatchFlight_WatchStats(t *testing.T) {
+	bf := cache.NewBatchFlight[int, int](1, 500, time.Second,
+		func(ctx context.Context, keys []int) (map[int]int, error) { return map[int]int{}, nil })
+	defer bf.Close()
+
+	var n atomic.Int64
+	bf.WatchStats(time.Millisecond, func(s cache.FlightStats) {
+		n.Add(1)
+	})
+	waitFor(t, func() bool { return n.Load() >= 2 }, "周期上报至少两次")
+
+	bf.Close()
+	snap := n.Load()
+	time.Sleep(20 * time.Millisecond) // ≫ 上报周期：足以发生 ~20 次误报
+	require.LessOrEqual(t, n.Load(), snap+1, "Close 后不再上报（允许一次在途）")
+
+	// interval <= 0 / report 为 nil 不启动（不 panic）
+	bf2 := cache.NewBatchFlight[int, int](1, 500, time.Second,
+		func(ctx context.Context, keys []int) (map[int]int, error) { return map[int]int{}, nil })
+	defer bf2.Close()
+	bf2.WatchStats(0, func(cache.FlightStats) { t.Error("不应启动") })
+	bf2.WatchStats(time.Millisecond, nil)
 }

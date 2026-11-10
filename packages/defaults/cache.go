@@ -25,4 +25,6 @@ var (
 	CacheFlightTimeout = 5 * time.Second
 	// CacheStatTTL 统计列缓存 TTL 默认值（短 TTL 读缓存：计数高频变更，有界陈旧）
 	CacheStatTTL = time.Minute
+	// CacheFlightStatsInterval 回源合并观测计数上报周期默认值（日志巡检节奏，非行为参数）
+	CacheFlightStatsInterval = time.Minute
 )

@@ -15,6 +15,7 @@ import (
 )
 
 // TimelineEntry 发件箱缓存条目 = 关注流游标二元组 (created_at, post_id)
+// （created_at = unix 毫秒，与收件箱 post_created_at / 归并游标同口径）
 type TimelineEntry struct {
 	PostID    int64
 	CreatedAt int64
@@ -31,6 +32,10 @@ type AuthorTimelineCache interface {
 	// （发布链路同步调用，O(log N)）；写失败时发布链路降级 fallback 扇出收件箱
 	// （宁重不漏，不允许无供给线）
 	Append(ctx context.Context, authorID, postID, createdAt int64) error
+	// BulkAppend 批量追加（晋升回填专用）：单次 ZADD 原子写入全量成员——
+	// 杜绝部分写入造洞（回填重投可安全重触发，key 未建 ⇔ 回填未落地）；
+	// 时间截尾 + 保险丝 + TTL 与 Append 同口径
+	BulkAppend(ctx context.Context, authorID int64, entries []TimelineEntry) error
 	// Window 按游标取窗：严格早于 (beforeTS, beforeID) 的至多 limit 条，(created_at, post_id) 倒序。
 	// 分流契约（缓存存在性 = pull 判据）：
 	//   - miss = true：该作者未缓存（key 不存在）→ 非 pull 对象，分流到收件箱路
@@ -38,6 +43,9 @@ type AuthorTimelineCache interface {
 	//   - miss = false：pull 对象，缓存即承诺窗口内全量，直接参与归并；
 	//     短取（len < limit）= 承诺窗口内见底，免回源
 	Window(ctx context.Context, authorID, beforeTS, beforeID int64, limit int) (entries []TimelineEntry, miss bool, err error)
+	// Exists 发件箱缓存 key 存在性（与 Window 的 miss 同源判据）：
+	// true = 已缓存（pull 供给在）；false = 未缓存（首升/重升/缓存丢失）→ 写侧晋升回填判据
+	Exists(ctx context.Context, authorID int64) (bool, error)
 	// MarkBigV 大V标识（防抖动）：SET + TTL，已存在覆盖刷新——晋升后至少 mark_ttl 内维持大V
 	// 供给路径，粉丝数在阈值附近抖动不切换供给线（发帖缓存连续、不造洞）
 	MarkBigV(ctx context.Context, authorID int64) error
@@ -117,20 +125,39 @@ func (a *AuthorTimelineCacheImpl) entryTTL() time.Duration {
 	return JitterTTL(a.ttl, defaults.CacheTTLJitter)
 }
 
-// Append 发布追加：ZADD + 时间截尾（承诺窗口外移除）+ 保险丝 + 刷新 TTL
+// Append 发布追加：写入 + 时间截尾（承诺窗口外移除）+ 保险丝 + 刷新 TTL
+// （发布链路同步调用，O(log N)）；写失败时发布链路降级 fallback 扇出收件箱
 func (a *AuthorTimelineCacheImpl) Append(ctx context.Context, authorID, postID, createdAt int64) error {
+	return a.BulkAppend(ctx, authorID, []TimelineEntry{{PostID: postID, CreatedAt: createdAt}})
+}
+
+// BulkAppend 批量追加：单次 ZADD 原子写入全量成员（防部分写入造洞）+ 时间截尾 + 保险丝 + TTL
+func (a *AuthorTimelineCacheImpl) BulkAppend(ctx context.Context, authorID int64, entries []TimelineEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	key := authorTimelineKey(authorID)
-	if err := a.c.ZAdd(ctx, key, []ZMember{{Score: float64(createdAt), Member: strconv.FormatInt(postID, 10)}}, a.entryTTL()); err != nil {
+	members := make([]ZMember, 0, len(entries))
+	for _, e := range entries {
+		members = append(members, ZMember{Score: float64(e.CreatedAt), Member: strconv.FormatInt(e.PostID, 10)})
+	}
+	if err := a.c.ZAdd(ctx, key, members, a.entryTTL()); err != nil {
 		return err
 	}
 	// 时间截尾：删承诺窗口（fanout.retention）外的 member——缓存 = 窗口内全量，
-	// 短取 ⇔ 承诺内见底（读侧免回源的零回源设计依据）
-	cutoff := float64(time.Now().Add(-a.retention).Unix())
+	// 短取 ⇔ 承诺内见底（读侧免回源的零回源设计依据）。
+	// 单位口径：score = created_at = unix 毫秒，cutoff 同为毫秒（与收件箱/游标一致）
+	cutoff := float64(time.Now().Add(-a.retention).UnixMilli())
 	if err := a.c.ZRemRangeByScore(ctx, key, cutoff, math.Inf(-1)); err != nil {
 		return err
 	}
 	// 保险丝：仅防事故刷帖撑爆内存，正常流量永不触发（触发即极端态，读侧短取见底即可）
 	return a.c.ZRemRangeByRank(ctx, key, 0, -(a.capacity + 1))
+}
+
+// Exists 发件箱缓存 key 存在性（与 Window 的 miss 同源判据）
+func (a *AuthorTimelineCacheImpl) Exists(ctx context.Context, authorID int64) (bool, error) {
+	return a.c.Exists(ctx, authorTimelineKey(authorID))
 }
 
 // MarkBigV 大V标识（防抖动）：SET + TTL，已存在覆盖刷新 TTL——晋升后至少 mark_ttl 内维持大V供给路径

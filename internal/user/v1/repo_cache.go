@@ -10,6 +10,7 @@ import (
 	media "rednote/internal/media/models"
 	models "rednote/internal/user/models"
 	"rednote/packages/cache"
+	"rednote/packages/defaults"
 	"rednote/packages/logger"
 
 	"gorm.io/datatypes"
@@ -84,6 +85,17 @@ func NewCachedUserRepo(inner *UserRepoImpl, c cache.UserEntityCache, cfg *config
 	// 禁用 stat 缓存时不建 flight：否则常驻空转 worker 且无人收敛
 	if r.statCache {
 		r.bfStat = cache.NewBatchFlight(cc.FlightWorkers, cc.FlightBatchSize, cc.FlightTimeout, r.fetchStatAndFill)
+	}
+	// A0 观测落地：合并器计数周期进日志（分片/挂 flight 等 B 类优化的触发条件判定依据）
+	r.bfProfile.WatchStats(defaults.CacheFlightStatsInterval, func(s cache.FlightStats) {
+		r.log.Info("flight stats", "flight", "user.profile",
+			"batches", s.Batches, "claimed", s.Claimed, "fetched", s.Fetched, "joined", s.Joined, "pending", s.Pending)
+	})
+	if r.statCache {
+		r.bfStat.WatchStats(defaults.CacheFlightStatsInterval, func(s cache.FlightStats) {
+			r.log.Info("flight stats", "flight", "user.stat",
+				"batches", s.Batches, "claimed", s.Claimed, "fetched", s.Fetched, "joined", s.Joined, "pending", s.Pending)
+		})
 	}
 	return r
 }

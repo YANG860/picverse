@@ -211,8 +211,8 @@ func (r *RedisCache) ZRandMember(ctx context.Context, key string, count int) ([]
 	return out, nil
 }
 
-// ZMScore 批量判定存在性（pipeline 多 ZSCORE，redis.Nil 记不存在；结果等长对齐）
-func (r *RedisCache) ZMScore(ctx context.Context, key string, members []string) ([]bool, error) {
+// ZMScores 批量取成员 score（pipeline 多 ZSCORE，redis.Nil 记不存在；结果等长对齐）
+func (r *RedisCache) ZMScores(ctx context.Context, key string, members []string) ([]ScoreResult, error) {
 	if len(members) == 0 {
 		return nil, nil
 	}
@@ -222,14 +222,14 @@ func (r *RedisCache) ZMScore(ctx context.Context, key string, members []string) 
 		cmds[i] = pipe.ZScore(ctx, key, m)
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, fmt.Errorf("cache zmscore %s: %w", key, err)
+		return nil, fmt.Errorf("cache zmscores %s: %w", key, err)
 	}
-	out := make([]bool, len(members))
+	out := make([]ScoreResult, len(members))
 	for i, cmd := range cmds {
 		if cmd.Err() == nil {
-			out[i] = true
+			out[i] = ScoreResult{Score: cmd.Val(), Exists: true}
 		} else if !errors.Is(cmd.Err(), goredis.Nil) {
-			return nil, fmt.Errorf("cache zmscore %s member %s: %w", key, members[i], cmd.Err())
+			return nil, fmt.Errorf("cache zmscores %s member %s: %w", key, members[i], cmd.Err())
 		}
 	}
 	return out, nil

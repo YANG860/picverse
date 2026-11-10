@@ -72,9 +72,9 @@ func (Noop) ZRandMember(ctx context.Context, key string, count int) ([]ZMember, 
 	return nil, nil
 }
 
-// ZMScore 全 false（无缓存 = 全未曝光，调用方全量放行）
-func (Noop) ZMScore(ctx context.Context, key string, members []string) ([]bool, error) {
-	out := make([]bool, len(members))
+// ZMScores 全不存在（无缓存 = 全未曝光，调用方全量放行）
+func (Noop) ZMScores(ctx context.Context, key string, members []string) ([]ScoreResult, error) {
+	out := make([]ScoreResult, len(members))
 	return out, nil
 }
 

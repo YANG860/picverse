@@ -53,9 +53,9 @@ type Cache interface {
 	ZRevRange(ctx context.Context, key string, start, stop int) ([]ZMember, error)
 	// ZRandMember 随机采样至多 count 名（不放回）；key 不存在返回空
 	ZRandMember(ctx context.Context, key string, count int) ([]ZMember, error)
-	// ZMScore 批量判定成员存在性，结果与 members 等长对齐（true=存在）；key 不存在全 false。
-	// 用于已曝光账本批量去重（seen 过滤）
-	ZMScore(ctx context.Context, key string, members []string) ([]bool, error)
+	// ZMScores 批量取成员 score，结果与 members 等长对齐（Exists=false 为不存在/已过期，Score 无意义）；
+	// key 不存在全 Exists=false。用于已曝光账本批量去重（seen 过滤）与曝光时刻读取（复推 LRS 排序）
+	ZMScores(ctx context.Context, key string, members []string) ([]ScoreResult, error)
 	// Rename 原子换 key（src → dst，dst 原值覆盖，TTL 跟随 src）；src 不存在报错。
 	// 用于整池重建的原子发布（build key 写满后一步换入，读侧无中间态）
 	Rename(ctx context.Context, src, dst string) error
@@ -67,6 +67,12 @@ type Cache interface {
 type ZMember struct {
 	Score  float64
 	Member string
+}
+
+// ScoreResult ZMScores 批量查询单成员结果（Exists=false 为不存在/已过期，Score 无意义）
+type ScoreResult struct {
+	Score  float64
+	Exists bool
 }
 
 // KVPair 批量写入对（MSet 用）。用切片而非 map：写入顺序确定，错误里的 key 可复现。

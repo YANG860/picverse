@@ -384,11 +384,11 @@ func (c *Client) ZRandMember(ctx context.Context, key string, count int) ([]cach
 	return out, nil
 }
 
-// ZMScore 批量判定成员存在性（结果等长对齐；过期 key 视为不存在）
-func (c *Client) ZMScore(ctx context.Context, key string, members []string) ([]bool, error) {
+// ZMScores 批量取成员 score（结果等长对齐；过期 key 视为不存在）
+func (c *Client) ZMScores(ctx context.Context, key string, members []string) ([]cache.ScoreResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]bool, len(members))
+	out := make([]cache.ScoreResult, len(members))
 	ze, ok := c.z[key]
 	if !ok || c.zExpired(ze) {
 		if ok {
@@ -397,7 +397,9 @@ func (c *Client) ZMScore(ctx context.Context, key string, members []string) ([]b
 		return out, nil
 	}
 	for i, m := range members {
-		_, out[i] = ze.members[m]
+		if score, hit := ze.members[m]; hit {
+			out[i] = cache.ScoreResult{Score: score, Exists: true}
+		}
 	}
 	return out, nil
 }
