@@ -95,3 +95,8 @@ out/
 deploy/**/.env
 config/config.yaml
 deploy/**/*.pem
+
+# ====================
+# 密钥/凭据（严禁入库）
+# ====================
+key.csv
