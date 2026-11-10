@@ -49,6 +49,7 @@ rednote 是一个仿小红书的图片社交论坛后端，基于 Go + ConnectRP
 | [packages/cache/cache.md](packages/cache/cache.md) | 缓存层（Cache-Aside）：通用原语 + 帖子/用户实体缓存 + 浏览计数器 |
 | [packages/redis/redis.md](packages/redis/redis.md) | Redis 客户端（连接工厂） |
 | [packages/meili/meili.md](packages/meili/meili.md) | Meilisearch 客户端：索引同步封装（EnsureIndex / Upsert / Delete，任务阻塞至生效） |
+| [packages/cms/cms.md](packages/cms/cms.md) | 腾讯云内容安全（CMS）客户端：文本 TMS + 图片 IMS 审核（Block/Review/Pass 裁决、服务不可用/内容不可审错误分离） |
 
 ### test — 测试
 | 文档 | 说明 |

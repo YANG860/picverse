@@ -47,7 +47,7 @@ rpc:
 s3:
   endpoint: "<S3_ENDPOINT_HOST:9000>"  # 服务端内部读写（Upload/Download/Delete）直连，不经公网
   access_key: "<REPLACE_ME>"   # MinIO MINIO_ROOT_USER
-  secret_key: "LwFebgYHVFg2JRaO18iprgHPe5BQgpXv8okatw9"
+  secret_key: "<REPLACE_ME>"
   region: "us-east-1"
   use_ssl: false
   bucket: "rednote"
@@ -69,6 +69,17 @@ meili:
   # Meilisearch 搜索引擎（搜推服务的索引同步与查询）
   url: "postgres://<PG_USER>:<PG_PASSWORD>@<PG_HOST>:5432/<PG_DB>?sslmode=disable"
   api_key: "<REPLACE_ME>"  # 容器 rednote-meili（MEILI_MASTER_KEY）
+
+cms:
+  # 腾讯云内容安全（packages/cms，文本 TMS + 图片 IMS）
+  enabled: false        # 总开关：false 时注入 Noop（直接放行），本地开发不依赖腾讯云
+  secret_id: "<REPLACE_ME>"   # 或环境变量 CMS_SECRET_ID（env 优先，密钥可不落 yaml）
+  secret_key: "<REPLACE_ME>" # 或环境变量 CMS_SECRET_KEY
+  region: "ap-guangzhou"      # 地域（TMS/IMS 全地域可用）
+  biz_type: ""                # 控制台识别策略编号（文本/图片共用），留空使用默认策略
+  timeout: 3s                 # 单次审核调用超时，0 使用默认 3s
+  gif_interval: 5             # 动图截帧：每 N 帧抽 1 帧（否则 IMS 只审首帧）
+  gif_max_frames: 5           # 动图最大截帧数（IMS 上限 5，超出自动截断）
 
 cache:
   enabled: false   # 缓存总开关：部署 redis 容器后置 true；false 时不连接 redis，行为与无缓存一致
@@ -92,13 +103,14 @@ bigv:
 
 fanout:
   # 收件箱（fanout_timelines）保留期清理，维护表大小（doc/internal/discover/discover.md）
-  retention: 720h        # 保留期按帖子时间（post_created_at），30 天；过期行由清理任务回收
+  retention: 720h        # 保留期按帖子时间（post_created_at），30 天；过期行由清理任务回收；同为晋升回填窗口与缓存截尾窗口（三者对齐）
   cleanup_interval: 1h   # 清理任务运行周期
+  backfill_limit: 500    # 晋升回填条数上限（大V缓存 key 缺失时回填窗口历史的取数熸断）
 
 hot:
   # 热榜池（rn:v1:hot:posts）维护任务与热度分（doc/internal/discover/plan_recommend_hot.md）
   refresh_interval: 10m  # 维护周期（整池重建：入池/算分/淘汰/TTL 续期）
-  window: 168h           # 候选时间窗（7 天；窗口外帖子自然出池）
+  window: 504h           # 候选时间窗（21 天；窗口外帖子自然出池）
   ttl: 30m               # 池 key TTL 兜底（维护停摆消亡，随写入续期）
   hard_cap: 500000       # 池容量事故保险丝（候选超限按分数截尾，正常永不触发）
   gravity: 1.5           # 热度分时间衰减陡度（越大越偏重新帖）
@@ -129,6 +141,10 @@ poller:
   batch_size: 100
   max_retry: 5
   publish_timeout: 10s
+  # LISTEN/NOTIFY 唤醒通路（默认启用）：out_box_entries 插入即触发 pg_notify 叫醒 poller，
+  # 发布时延从平均 interval/2 (~250ms) 压到毫秒级；ticker 仍保留作兜底（丢通知/断连/延迟消息到期）
+  # 置 true 可回退纯轮询（kill-switch，语义不变）
+  wake_disabled: false
 
 consumer:
   handle_timeout: 30s # 单条消息处理超时（防挂死阻塞消息循环），超时 Nak 重投

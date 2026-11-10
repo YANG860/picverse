@@ -42,6 +42,8 @@ var (
 	FavouriteLimitExceeded = New(1306, errors.New("favourite limit exceeded"))
 	// InvalidComment 评论内容非法（空/超 500 rune/含控制字符，见 utils.ValidateComment）
 	InvalidComment = New(1307, errors.New("invalid comment"))
+	// ContentRejected 内容审核拒绝（文本违规或建议人工复审，见 packages/cms；与 InvalidComment 的“格式非法”语义区分）
+	ContentRejected = New(1308, errors.New("content rejected by moderation"))
 )
 
 // user

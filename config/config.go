@@ -22,6 +22,7 @@ type Config struct {
 	Fanout    FanoutConfig    `mapstructure:"fanout"`
 	Hot       HotConfig       `mapstructure:"hot"`
 	Recommend RecommendConfig `mapstructure:"recommend"`
+	CMS       CMSConfig       `mapstructure:"cms"`
 	Services  ServicesConfig  `mapstructure:"services"`
 	RPC       RPCConfig       `mapstructure:"rpc"`
 }
@@ -43,6 +44,25 @@ type ServicesConfig struct {
 	Media    string `mapstructure:"media"`
 	Post     string `mapstructure:"post"`
 	Discover string `mapstructure:"discover"`
+}
+
+// CMSConfig 腾讯云内容安全（CMS，文本 TMS + 图片 IMS）配置（packages/cms）
+type CMSConfig struct {
+	// Enabled 总开关：false 时注入 Noop（直接放行），本地开发不依赖腾讯云
+	Enabled bool `mapstructure:"enabled"`
+	// SecretID/SecretKey 访问密钥（env CMS_SECRET_ID/CMS_SECRET_KEY 可覆盖，密钥可不落 yaml）
+	SecretID  string `mapstructure:"secret_id"`
+	SecretKey string `mapstructure:"secret_key"`
+	// Region 地域（TMS/IMS 全地域可用，如 ap-guangzhou）
+	Region string `mapstructure:"region"`
+	// BizType 控制台配置的识别策略编号（文本/图片共用），留空使用默认策略
+	BizType string `mapstructure:"biz_type"`
+	// Timeout 单次审核调用超时，0 使用默认 3s
+	Timeout time.Duration `mapstructure:"timeout"`
+	// GifInterval/GifMaxFrames 动图截帧（否则 IMS 只审首帧）：每 N 帧抽 1 帧、最多 M 帧
+	// （IMS MaxFrames 上限 5，超出自动截断）；0 使用默认 5/5
+	GifInterval  int64 `mapstructure:"gif_interval"`
+	GifMaxFrames int64 `mapstructure:"gif_max_frames"`
 }
 
 // CacheConfig 缓存层配置（packages/cache）
@@ -93,6 +113,8 @@ type FanoutConfig struct {
 	Retention time.Duration `mapstructure:"retention"`
 	// CleanupInterval 清理任务运行周期，0 使用默认 1h
 	CleanupInterval time.Duration `mapstructure:"cleanup_interval"`
+	// BackfillLimit 晋升回填条数上限（大V缓存 key 缺失时回填承诺窗口历史的取数熸断），0 使用默认 500
+	BackfillLimit int `mapstructure:"backfill_limit"`
 }
 
 // HotConfig 热榜池（rn:v1:hot:posts）维护任务与热度分配置
@@ -260,6 +282,9 @@ type PollerConfig struct {
 	BatchSize      int           `mapstructure:"batch_size"`
 	MaxRetry       int           `mapstructure:"max_retry"`
 	PublishTimeout time.Duration `mapstructure:"publish_timeout"`
+	// WakeDisabled 关闭 LISTEN/NOTIFY 唤醒通路（默认启用）：
+	// 关闭后退化为纯 ticker 轮询，语义不变、仅时延回到 interval/2 量级（运维 kill-switch）
+	WakeDisabled bool `mapstructure:"wake_disabled"`
 }
 
 type ConsumerConfig struct {

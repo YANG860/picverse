@@ -49,6 +49,8 @@
 | 1304 | `NotEditable` | 帖子不可编辑（非 DRAFT / 已流转，对外不区分） |
 | 1305 | `Banned` | 帖子已被封禁 |
 | 1306 | `FavouriteLimitExceeded` | 收藏夹容量上限（`defaults.FavouriteCap`，仅新增收藏校验） |
+| 1307 | `InvalidComment` | 评论内容非法（空/超 500 rune/含控制字符） |
+| 1308 | `ContentRejected` | 内容审核拒绝（文本违规/建议人工复审，见 [cms](../cms/cms.md)；与 1307 的“格式非法”语义区分） |
 
 ### user
 | code | 变量 | 含义 |
