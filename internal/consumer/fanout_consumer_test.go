@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"rednote/packages/errmsg"
 	"rednote/test/testredis"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,6 +100,13 @@ type fakeTimeline struct {
 	markErr   error
 	markCnt   int // MarkBigV 调用次数（断言“不刷新 TTL”）
 	existsErr error
+
+	// 晋升回填相关（Exists 判据 + BulkAppend 写入）
+	keyExists    bool
+	keyExistsErr error
+	bulkErr      error
+	bulkCalls    int
+	gotBulk      []cache.TimelineEntry
 }
 
 func (f *fakeTimeline) Append(_ context.Context, authorID, postID, createdAt int64) error {
@@ -125,12 +134,28 @@ func (f *fakeTimeline) IsBigV(context.Context, int64) (bool, error) {
 	return f.marked, nil
 }
 
+func (f *fakeTimeline) Exists(context.Context, int64) (bool, error) {
+	if f.keyExistsErr != nil {
+		return false, f.keyExistsErr
+	}
+	return f.keyExists, nil
+}
+
+func (f *fakeTimeline) BulkAppend(_ context.Context, _ int64, entries []cache.TimelineEntry) error {
+	if f.bulkErr != nil {
+		return f.bulkErr
+	}
+	f.bulkCalls++
+	f.gotBulk = append([]cache.TimelineEntry(nil), entries...)
+	return nil
+}
+
 const (
 	testPostID   = "1700000000000000001"
 	testAuthorID = "1700000000000000002"
 )
 
-// newTestFanoutConsumer 构造发帖侧测试消费者（fanoutCap=3 便于触发溢出安全阀）
+// newTestFanoutConsumer 构造发帖侧测试消费者（fanoutCap=3 便于触发溢出安全阀；maxRetry=5 模拟生产重投预算）
 func newTestFanoutConsumer(p postv1connect.PostServiceClient, u userv1connect.UserServiceClient,
 	fo discoverv1.FanoutRepo, tl cache.AuthorTimelineCache, d commonv1.ProcessedMessageRepository) *FanoutConsumer {
 	if p == nil {
@@ -139,14 +164,16 @@ func newTestFanoutConsumer(p postv1connect.PostServiceClient, u userv1connect.Us
 		}}
 	}
 	return &FanoutConsumer{
-		MessageLoop: &MessageLoop[*postv1.PostMessage]{Consumer: Consumer{log: slog.Default()}},
-		PostService: p,
-		UserService: u,
-		Fanout:      fo,
-		Timeline:    tl,
-		HotPool:     cache.NewHotPoolCache(testredis.New(), nil), // 发帖钩子真身（默认；入池语义用例另建）
-		Dedup:       d,
-		fanoutCap:   3,
+		MessageLoop:   &MessageLoop[*postv1.PostMessage]{Consumer: Consumer{log: slog.Default(), maxRetry: 5}},
+		PostService:   p,
+		UserService:   u,
+		Fanout:        fo,
+		Timeline:      tl,
+		HotPool:       cache.NewHotPoolCache(testredis.New(), nil), // 发帖钩子真身（默认；入池语义用例另建）
+		Dedup:         d,
+		fanoutCap:     3,
+		retention:     30 * 24 * time.Hour,
+		backfillLimit: 500,
 	}
 }
 
@@ -385,6 +412,136 @@ func TestHandlePublishFanout_MarkError(t *testing.T) {
 	ack, err = c2.handlePublishFanout(ctx, fanoutMsg(), testMsgID)
 	require.Error(t, err)
 	assert.False(t, ack)
+}
+
+// TestHandlePublishFanout_Backfill 晋升回填：缓存 key 缺失（首升/重升/缓存丢失自愈）→
+// 回填承诺窗口内已发布帖（过滤草稿/审核中/超窗）→ 再追加当前帖
+func TestHandlePublishFanout_Backfill(t *testing.T) {
+	now := time.Now().UnixMilli()
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}}
+	p.viewPages = [][]*postv1.PostBrief{
+		{
+			{PostId: "1700000000000000031", CreatedAt: strconv.FormatInt(now-1000, 10), Status: postv1.PostStatus_POST_STATUS_PUBLISHED},
+			{PostId: "1700000000000000032", CreatedAt: strconv.FormatInt(now-2000, 10), Status: postv1.PostStatus_POST_STATUS_AUDITING}, // 审核中不入
+			{PostId: "1700000000000000033", CreatedAt: strconv.FormatInt(now-3000, 10), Status: postv1.PostStatus_POST_STATUS_PUBLISHED},
+		},
+		{
+			// 超窗（30d 前）：触窗口下界即停，后续页不再翻
+			{PostId: "1700000000000000034", CreatedAt: strconv.FormatInt(now-31*24*time.Hour.Milliseconds(), 10), Status: postv1.PostStatus_POST_STATUS_PUBLISHED},
+			{PostId: "1700000000000000035", CreatedAt: strconv.FormatInt(now-32*24*time.Hour.Milliseconds(), 10), Status: postv1.PostStatus_POST_STATUS_PUBLISHED},
+		},
+	}
+	u := &fakeUserClient{followers: 100}
+	fo := &fakeFanout{}
+	tl := &fakeTimeline{}
+	c := newTestFanoutConsumer(p, u, fo, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.NoError(t, err)
+	assert.True(t, ack)
+
+	assert.Equal(t, 2, p.viewCalls, "触窗即停，不再翻后续页")
+	assert.Equal(t, 1, tl.bulkCalls)
+	assert.Equal(t, []cache.TimelineEntry{
+		{PostID: 1700000000000000031, CreatedAt: now - 1000},
+		{PostID: 1700000000000000033, CreatedAt: now - 3000},
+	}, tl.gotBulk, "只回填窗口内已发布帖")
+	assert.Equal(t, 1, tl.appends, "回填后追加当前帖")
+	assert.Zero(t, fo.gotPostID, "大V不扇出")
+}
+
+// TestHandlePublishFanout_BackfillSkipCached 缓存已建立（正常大V发帖）：不取数不回填，直接追加
+func TestHandlePublishFanout_BackfillSkipCached(t *testing.T) {
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}}
+	u := &fakeUserClient{followers: 100}
+	tl := &fakeTimeline{keyExists: true}
+	c := newTestFanoutConsumer(p, u, &fakeFanout{}, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.NoError(t, err)
+	assert.True(t, ack)
+
+	assert.Zero(t, p.viewCalls, "key 在：回填判据不触发")
+	assert.Zero(t, tl.bulkCalls)
+	assert.Equal(t, 1, tl.appends)
+}
+
+// TestHandlePublishFanout_BackfillTransientRetry 回填瞬时错误且非末次投递 → RETRY 重投，
+// 当前帖供给线暂缓建立（回填先于追加，重投时 key 未建仍可重触发）
+func TestHandlePublishFanout_BackfillTransientRetry(t *testing.T) {
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}, viewErr: errors.New("post service down")}
+	u := &fakeUserClient{followers: 100}
+	fo := &fakeFanout{}
+	tl := &fakeTimeline{}
+	c := newTestFanoutConsumer(p, u, fo, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.ErrorContains(t, err, "backfill")
+	assert.False(t, ack, "瞬时错误 RETRY 重投")
+	assert.Zero(t, tl.appends, "供给线留待重投建立")
+	assert.Zero(t, fo.gotPostID)
+}
+
+// TestHandlePublishFanout_BackfillExhaustedDegrade 重试耗尽（末次投递）→ 降级跳过回填，
+// 保当前帖供给线（宁重不漏优先于历史完整）
+func TestHandlePublishFanout_BackfillExhaustedDegrade(t *testing.T) {
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}, viewErr: errors.New("post service down")}
+	u := &fakeUserClient{followers: 100}
+	fo := &fakeFanout{}
+	tl := &fakeTimeline{}
+	c := newTestFanoutConsumer(p, u, fo, tl, &fakeDedup{applied: true})
+
+	// maxRetry=5 的第 5 次投递：耗尽即降级
+	ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+	ack, err := c.handlePublishFanout(ctx, fanoutMsg(), testMsgID)
+	require.NoError(t, err)
+	assert.True(t, ack)
+	assert.Zero(t, tl.bulkCalls)
+	assert.Equal(t, 1, tl.appends, "降级后当前帖照常入缓存")
+}
+
+// TestHandlePublishFanout_BackfillBizFailDegrade 取数业务 fail（终态）→ 降级跳过回填，主链路继续
+func TestHandlePublishFanout_BackfillBizFailDegrade(t *testing.T) {
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}, viewFail: errmsg.NotFound}
+	u := &fakeUserClient{followers: 100}
+	fo := &fakeFanout{}
+	tl := &fakeTimeline{}
+	c := newTestFanoutConsumer(p, u, fo, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.NoError(t, err)
+	assert.True(t, ack, "业务终态不重投")
+	assert.Zero(t, tl.bulkCalls)
+	assert.Equal(t, 1, tl.appends, "回填是补给非红线，主链路继续")
+}
+
+// TestHandlePublishFanout_BackfillBulkErrRetry 回填写入瞬时错误 → RETRY 重投
+func TestHandlePublishFanout_BackfillBulkErrRetry(t *testing.T) {
+	now := time.Now().UnixMilli()
+	p := &fakePostService{resp: &postv1.GetPostsByIDsResponse{
+		Results: []*postv1.PostResult{{PostId: testPostID, Post: publishedPost(testPostID)}},
+	}}
+	p.viewPages = [][]*postv1.PostBrief{{
+		{PostId: "1700000000000000031", CreatedAt: strconv.FormatInt(now-1000, 10), Status: postv1.PostStatus_POST_STATUS_PUBLISHED},
+	}}
+	u := &fakeUserClient{followers: 100}
+	tl := &fakeTimeline{bulkErr: errors.New("redis down")}
+	c := newTestFanoutConsumer(p, u, &fakeFanout{}, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.ErrorContains(t, err, "bulk append")
+	assert.False(t, ack, "瞬时错误 RETRY 重投（BulkAppend 原子，重投可重触发）")
+	assert.Zero(t, tl.appends)
 }
 
 // TestHandlePublishFanout_HotPoolAdd 发帖钩子：发布分流后 0 分占位入热池（新帖秒级可被探索位采样）

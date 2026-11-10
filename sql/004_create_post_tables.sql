@@ -75,3 +75,10 @@ CREATE INDEX IF NOT EXISTS idx_posts_author_created
 --   WHERE post_id = ?
 CREATE INDEX IF NOT EXISTS idx_post_medias_post_id
     ON post_medias (post_id);
+
+-- 索引 3: 热池候选窗口扫描（维护任务每周期全量）
+-- 对应 repo.ListHotCandidates()
+--   WHERE status = PUBLISHED AND created_at > ? ORDER BY id
+-- status 区分度低不入索引（行过滤即可），created_at 范围过滤走 B-tree 避免全表扫描
+CREATE INDEX IF NOT EXISTS idx_posts_created_at
+    ON posts (created_at);

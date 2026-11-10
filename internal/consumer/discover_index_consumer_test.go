@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	commonpb "rednote/gen/go/common/v1"
 	postv1 "rednote/gen/go/post/v1"
 	"rednote/gen/go/post/v1/postv1connect"
 	commonv1 "rednote/internal/common/v1"
@@ -46,12 +47,18 @@ func (f *fakeMeili) RemovePost(_ context.Context, postID string) error {
 	return nil
 }
 
-// fakePostService 覆写 GetPostsByIDs（未覆写方法调用会 panic）
+// fakePostService 覆写 GetPostsByIDs / ViewPostByAuthor（未覆写方法调用会 panic）
 type fakePostService struct {
 	postv1connect.PostServiceClient
 
 	resp *postv1.GetPostsByIDsResponse
 	err  error
+
+	// ViewPostByAuthor 供给（晋升回填取数）：每调一页，尽则翻页到底
+	viewPages [][]*postv1.PostBrief
+	viewErr   error
+	viewFail  *commonpb.Error
+	viewCalls int
 }
 
 func (f *fakePostService) GetPostsByIDs(_ context.Context, _ *connect.Request[postv1.GetPostsByIDsRequest]) (*connect.Response[postv1.GetPostsByIDsResponse], error) {
@@ -59,6 +66,26 @@ func (f *fakePostService) GetPostsByIDs(_ context.Context, _ *connect.Request[po
 		return nil, f.err
 	}
 	return connect.NewResponse(f.resp), nil
+}
+
+func (f *fakePostService) ViewPostByAuthor(_ context.Context, _ *connect.Request[postv1.ViewPostByAuthorRequest]) (*connect.Response[postv1.ViewPostByAuthorResponse], error) {
+	f.viewCalls++
+	if f.viewErr != nil {
+		return nil, f.viewErr
+	}
+	if f.viewFail != nil {
+		return connect.NewResponse(&postv1.ViewPostByAuthorResponse{Fail: true, Err: f.viewFail}), nil
+	}
+	if len(f.viewPages) == 0 {
+		return connect.NewResponse(&postv1.ViewPostByAuthorResponse{}), nil // 翻页到底
+	}
+	page := f.viewPages[0]
+	f.viewPages = f.viewPages[1:]
+	resp := &postv1.ViewPostByAuthorResponse{Posts: page}
+	if len(f.viewPages) > 0 {
+		resp.Cursor = &commonpb.Cursor{Str: "next"}
+	}
+	return connect.NewResponse(resp), nil
 }
 
 func newTestIndexConsumer(m meili.MeiliRepo, p postv1connect.PostServiceClient, d commonv1.ProcessedMessageRepository) *DiscoverIndexConsumer {

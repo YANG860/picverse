@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"testing"
 	"time"
 
@@ -69,7 +70,7 @@ func TestGetFollowingFeedInboxOnly(t *testing.T) {
 	ctx := context.Background()
 
 	// uid=1 收件箱 5 条：(ts, post_id) = (t-400,1)(t-350,2)(t-300,3)(t-200,4)(t-100,5)（时间戳须在承诺窗口内）
-	t0 := time.Now().Unix()
+	t0 := time.Now().UnixMilli()
 	for _, p := range []struct{ postID, ts int64 }{{1, t0 - 400}, {2, t0 - 350}, {3, t0 - 300}, {4, t0 - 200}, {5, t0 - 100}} {
 		require.NoError(t, fo.WriteInbox(ctx, p.postID, 500, p.ts, []int64{1}))
 	}
@@ -101,7 +102,7 @@ func TestGetFollowingFeedMergePull(t *testing.T) {
 	ctx := context.Background()
 
 	// 普通作者 500：扇出进收件箱；大V 2002：只在发件箱缓存（写侧分流，不扇出）
-	t0 := time.Now().Unix()
+	t0 := time.Now().UnixMilli()
 	require.NoError(t, fo.WriteInbox(ctx, 1, 500, t0-400, []int64{1}))
 	require.NoError(t, fo.WriteInbox(ctx, 3, 500, t0-200, []int64{1}))
 	require.NoError(t, u.Timeline.Append(ctx, 2002, 2, t0-300))
@@ -119,7 +120,7 @@ func TestGetFollowingFeedDedup(t *testing.T) {
 	u, fo := newFeedUsecase(t)
 	ctx := context.Background()
 
-	t0 := time.Now().Unix()
+	t0 := time.Now().UnixMilli()
 	require.NoError(t, fo.WriteInbox(ctx, 2, 500, t0-100, []int64{1})) // 溢出/降级边界双写
 	require.NoError(t, u.Timeline.Append(ctx, 2002, 2, t0-100))
 
@@ -133,7 +134,7 @@ func TestGetFollowingFeedMissSkip(t *testing.T) {
 	u, fo := newFeedUsecase(t)
 	ctx := context.Background()
 
-	t0 := time.Now().Unix()
+	t0 := time.Now().UnixMilli()
 	require.NoError(t, fo.WriteInbox(ctx, 1, 500, t0-200, []int64{1}))
 	require.NoError(t, u.Timeline.Append(ctx, 2002, 2, t0-100))
 
@@ -241,7 +242,7 @@ func TestGetRecommendFeed(t *testing.T) {
 	assert.Len(t, resp.GetPostIds(), 3, "正文 2 + 探索位 1")
 	assert.NotNil(t, resp.GetCursor(), "批短但批内未用尽（3/5）→ 续游标")
 
-	// 二次请求：已曝光的不再出现（1,2 + 探索位已记账）
+	// 二次请求：已曝光的不再进入正文（降权进补位层），产出即记账（复推 LRS/轮换依据）
 	seen, err := u.Seen.Filter(ctx, 1, []int64{1, 2, 3, 4, 5})
 	require.NoError(t, err)
 	assert.True(t, seen[0] && seen[1], "产出即记账")
@@ -294,4 +295,101 @@ func TestGetRecommendFeedInvalidUID(t *testing.T) {
 	resp, err := u.GetRecommendFeed(context.Background(), &discoverv1.GetRecommendFeedRequest{Uid: "abc"})
 	require.NoError(t, err)
 	assert.True(t, resp.GetFail())
+}
+
+// newRepeatUsecase 带可控曝光账本的推荐流用例：seen 账本底层 client 单独持有，
+// 便于注入历史曝光时刻（LRS 排序输入）
+func newRepeatUsecase(t *testing.T) (*DiscoverUsecaseImpl, cache.Cache) {
+	t.Helper()
+	rdb := testredis.New()
+	return &DiscoverUsecaseImpl{
+		HotPool:             cache.NewHotPoolCache(testredis.New(), nil),
+		Seen:                cache.NewSeenCache(rdb, nil),
+		log:                 slog.Default(),
+		recommendScanFactor: 3, recommendScatterWindow: 3, recommendExploreRatio: 0.1,
+	}, rdb
+}
+
+// seedSeenAt 直接写底层账本 score（key rn:v1:seen:{uid}，见 cache.seenPrefix）：
+// Mark 只记当下时刻，历史曝光时刻用底层 Cache 构造
+func seedSeenAt(t *testing.T, rdb cache.Cache, uid int64, seenAt map[int64]float64) {
+	t.Helper()
+	ms := make([]cache.ZMember, 0, len(seenAt))
+	for pid, at := range seenAt {
+		ms = append(ms, cache.ZMember{Score: at, Member: strconv.FormatInt(pid, 10)})
+	}
+	key := "rn:v1:seen:" + strconv.FormatInt(uid, 10)
+	require.NoError(t, rdb.ZAdd(context.Background(), key, ms, time.Hour))
+}
+
+// TestGetRecommendFeedRepeatBackfill 已曝光降权不剔除：未曝光正文在前，
+// 不足时按最久未曝光优先（LRS）补位在后，页满恒有内容可看
+func TestGetRecommendFeedRepeatBackfill(t *testing.T) {
+	u, rdb := newRepeatUsecase(t)
+	ctx := context.Background()
+	require.NoError(t, u.HotPool.Rebuild(ctx, []cache.HotEntry{
+		{PostID: 1, AuthorID: 10, Score: 4},
+		{PostID: 2, AuthorID: 20, Score: 3},
+		{PostID: 3, AuthorID: 30, Score: 2},
+		{PostID: 4, AuthorID: 40, Score: 1},
+	}))
+	// 3 号最久未看（曝光时刻最早）→ 补位首选；1 号未曝光
+	seedSeenAt(t, rdb, 1, map[int64]float64{2: 2000, 3: 1000, 4: 3000})
+
+	// limit=2：正文配额 1（1 号）+ 补位 1 条（3 号 LRS 最旧）；探索位采到的均是已曝光 → 空缺由补位补满
+	resp, err := u.GetRecommendFeed(ctx, recommendReq(0, 2))
+	require.NoError(t, err)
+	require.False(t, resp.GetFail())
+	assert.Equal(t, []string{"1", "3"}, resp.GetPostIds(), "未曝光正文在前 + 已曝光 LRS 补位在后")
+}
+
+// TestGetRecommendFeedRepeatLRS 全已曝光：页满复推（LRS 最久未看优先），
+// 复推重记刷新曝光时刻 → 重拉首页换下一批（自然轮换）
+func TestGetRecommendFeedRepeatLRS(t *testing.T) {
+	u, rdb := newRepeatUsecase(t)
+	ctx := context.Background()
+	entries := make([]cache.HotEntry, 0, 6)
+	seenAt := make(map[int64]float64, 6)
+	for i := 1; i <= 6; i++ {
+		entries = append(entries, cache.HotEntry{PostID: int64(i), AuthorID: int64(10 * i), Score: float64(7 - i)})
+		seenAt[int64(i)] = float64(1000 * i) // 1 号最久未看
+	}
+	require.NoError(t, u.HotPool.Rebuild(ctx, entries))
+	seedSeenAt(t, rdb, 1, seenAt)
+
+	// 首页 limit=2：全已曝光 → 取 LRS 最旧两条（1、2 号），页满恒有内容
+	resp, err := u.GetRecommendFeed(ctx, recommendReq(0, 2))
+	require.NoError(t, err)
+	require.False(t, resp.GetFail())
+	assert.Equal(t, []string{"1", "2"}, resp.GetPostIds(), "全已曝光页满：LRS 最久未看优先")
+	require.NotNil(t, resp.GetCursor(), "批满（6/6）续游标")
+
+	// 重拉首页：1、2 号刚复推（记账刷新曝光时刻）→ 沉底，换下一批
+	resp, err = u.GetRecommendFeed(ctx, recommendReq(0, 2))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"3", "4"}, resp.GetPostIds(), "刚复推的沉底，自然轮换")
+}
+
+// TestGetRecommendFeedNoSkipUnseen 游标不跳过未曝光：配额满后遇未曝光即停，
+// 位置留给下页（宁缓不漏）
+func TestGetRecommendFeedNoSkipUnseen(t *testing.T) {
+	u, rdb := newRepeatUsecase(t)
+	ctx := context.Background()
+	require.NoError(t, u.HotPool.Rebuild(ctx, []cache.HotEntry{
+		{PostID: 1, AuthorID: 10, Score: 3},
+		{PostID: 2, AuthorID: 20, Score: 2},
+		{PostID: 3, AuthorID: 30, Score: 1},
+	}))
+	seedSeenAt(t, rdb, 1, map[int64]float64{2: 5000})
+
+	// limit=1：正文配额 1（1 号）；3 号未曝光不被游标跳过 → 下页可见
+	resp, err := u.GetRecommendFeed(ctx, recommendReq(0, 1))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"1"}, resp.GetPostIds())
+	require.NotNil(t, resp.GetCursor(), "未曝光 3 号待消费，续游标")
+
+	resp, err = u.GetRecommendFeed(ctx, recommendReq(utils.ParseOffsetCursor(resp.GetCursor())))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"3"}, resp.GetPostIds(), "未曝光 3 号未被跳过")
+	assert.Nil(t, resp.GetCursor(), "扫尾到底")
 }

@@ -17,6 +17,7 @@ import (
 	"rednote/packages/logger"
 	"rednote/packages/mq"
 	"strconv"
+	"time"
 
 	"connectrpc.com/connect"
 	"gorm.io/gorm"
@@ -35,6 +36,10 @@ type FanoutConsumer struct {
 	Dedup       commonv1.ProcessedMessageRepository
 
 	fanoutCap int64 // 大V晋升线（cfg.BigV.PromoteFollowers）：粉丝数 ≥ 该值写缓存走 pull，否则扇出
+
+	// 晋升回填参数（缓存 key 缺失时补承诺窗口历史，见 doc/internal/discover/discover.md）
+	retention     time.Duration // 承诺窗口（fanout.retention）：回填过滤窗口，与缓存截尾/收件箱保留期同口径
+	backfillLimit int           // 单作者单次回填条数上限（取数熸断，防高产作者拉爆取数）
 }
 
 // NewFanoutConsumer 创建关注流扇出消费者（消费 post 流）
@@ -46,14 +51,24 @@ func NewFanoutConsumer(mqClient mq.MQClient, lf logger.LoggerFactory, cfg *confi
 	if fanoutCap <= 0 {
 		fanoutCap = defaults.BigVPromoteFollowers
 	}
+	retention := cfg.Fanout.Retention
+	if retention <= 0 {
+		retention = defaults.FanoutRetention
+	}
+	backfillLimit := cfg.Fanout.BackfillLimit
+	if backfillLimit <= 0 {
+		backfillLimit = defaults.FanoutBackfillLimit
+	}
 	c := &FanoutConsumer{
-		PostService: postService,
-		UserService: userService,
-		Fanout:      fanout,
-		Timeline:    timeline,
-		HotPool:     hotPool,
-		Dedup:       dedup,
-		fanoutCap:   fanoutCap,
+		PostService:   postService,
+		UserService:   userService,
+		Fanout:        fanout,
+		Timeline:      timeline,
+		HotPool:       hotPool,
+		Dedup:         dedup,
+		fanoutCap:     fanoutCap,
+		retention:     retention,
+		backfillLimit: backfillLimit,
 	}
 	c.MessageLoop = NewMessageLoop(
 		newConsumer(cfg.Consumer.Discover.Fanout.Name, cfg.Consumer.Discover.Fanout.MaxRetry, "", cfg.Consumer.HandleTimeout,
@@ -168,9 +183,109 @@ func (c *FanoutConsumer) dispatchPublishFanout(ctx context.Context, postID, auth
 		return err
 	}
 	if viaCache {
+		// 大V供给：缓存 key 缺失（首升/重升/缓存丢失）→ 先回填承诺窗口历史，再追加当前帖
+		if err := c.backfillTimeline(ctx, authorID); err != nil {
+			return err
+		}
 		return c.appendOrFallback(ctx, postID, authorID, createdAt) // ①② 大V供给
 	}
 	return c.fanoutToInbox(ctx, postID, authorID, createdAt) // ③ 普通作者
+}
+
+// backfillPageSize 晋升回填取数页大小（契约 common.v1.Cursor.limit < 1000，取 500 减往返）
+const backfillPageSize = 500
+
+// backfillTimeline 晋升回填：缓存 key 缺失（首升/标识过期后重升/缓存丢失自愈）时，
+// 把作者承诺窗口（fanout.retention）内已发布帖子回填发件箱缓存，使"缓存 = 窗口内全量"
+// 对晋升前帖子同样成立（新粉丝 pull 即见历史；老粉丝由收件箱路供给，双路重复由归并去重兕底）。
+// 判据与读侧分流同源（key 存在性）；BulkAppend 单命令原子写入，杜绝部分写入造洞（重投可安全重触发）。
+// 失败语义（回填是补给非红线，当前帖供给线是红线）：
+//   - 瞬时错误且非末次投递 → RETRY 重投（回填先于追加，重投时 key 未建仍可重触发）；
+//   - 永久错误/业务终态/重试耗尽 → 降级跳过回填，主链路继续追加（宁重不漏优先于历史完整）
+func (c *FanoutConsumer) backfillTimeline(ctx context.Context, authorID int64) error {
+	exists, err := c.Timeline.Exists(ctx, authorID)
+	if err != nil {
+		return c.degradeOrRetry(ctx, "exists check", authorID, err)
+	}
+	if exists {
+		return nil // 已有缓存供给（正常大V发帖路径），回填无必要
+	}
+	entries, err := c.fetchWindowPosts(ctx, authorID)
+	if err != nil {
+		return c.degradeOrRetry(ctx, "fetch posts", authorID, err)
+	}
+	if len(entries) == 0 {
+		return nil // 窗口内无可回填（新晋/久未发帖）：追加当前帖即建立缓存
+	}
+	if err := c.Timeline.BulkAppend(ctx, authorID, entries); err != nil {
+		return c.degradeOrRetry(ctx, "bulk append", authorID, err)
+	}
+	return nil
+}
+
+// degradeOrRetry 回填失败裁决：瞬时错误且非末次投递 → 返回错误 RETRY 重投；
+// 其余（永久错误/业务终态/重试耗尽）→ Warn 降级返回 nil，保当前帖供给线
+func (c *FanoutConsumer) degradeOrRetry(ctx context.Context, op string, authorID int64, err error) error {
+	if classifyErr(err) == RETRY && (c.maxRetry <= 0 || DeliveredFrom(ctx) < uint64(c.maxRetry)) {
+		return fmt.Errorf("fanout: backfill %s (author %d) failed: %w", op, authorID, err)
+	}
+	c.log.Warn("backfill 降级跳过回填", "op", op, "author_id", authorID,
+		"delivered", DeliveredFrom(ctx), "error", err)
+	return nil
+}
+
+// fetchWindowPosts 取作者承诺窗口内已发布帖子（新→旧翻页）。
+// viewer=author 取作者视角列表（含草稿/审核中）→ 本层过滤 PUBLISHED；
+// 短页（游标空）/触达窗口下界/触达回填上限即停；created_at 非法条目跳过留痕（坏数据不入缓存）
+func (c *FanoutConsumer) fetchWindowPosts(ctx context.Context, authorID int64) ([]cache.TimelineEntry, error) {
+	uid := strconv.FormatInt(authorID, 10)
+	cutoff := time.Now().Add(-c.retention).UnixMilli()
+	entries := make([]cache.TimelineEntry, 0, 32)
+	cursor := &commonpb.Cursor{Limit: backfillPageSize} // 首页无时间戳 → 全量（ParseTimeCursor 回退 now）
+	for {
+		resp, err := c.PostService.ViewPostByAuthor(ctx, connect.NewRequest(&postv1.ViewPostByAuthorRequest{
+			ViewerId: uid, AuthorId: uid, Cursor: cursor,
+		}))
+		if err != nil {
+			return nil, fmt.Errorf("post.ViewPostByAuthor failed: %w", err)
+		}
+		if resp.Msg.GetFail() {
+			// 业务 fail 是终态：携带 errBizFail 哨兵，上层裁决为降级跳过
+			return nil, fmt.Errorf("post.ViewPostByAuthor fail: code=%d msg=%s: %w",
+				resp.Msg.GetErr().GetCode(), resp.Msg.GetErr().GetMsg(), errBizFail)
+		}
+		posts := resp.Msg.GetPosts()
+		hitCutoff := false
+		for _, p := range posts {
+			if p.GetStatus() != postv1.PostStatus_POST_STATUS_PUBLISHED {
+				continue // 草稿/审核中不入关注流
+			}
+			created, perr := strconv.ParseInt(p.GetCreatedAt(), 10, 64)
+			if perr != nil {
+				c.log.Warn("skip malformed backfill created_at", "author_id", authorID,
+					"post_id", p.GetPostId(), "created_at", p.GetCreatedAt())
+				continue
+			}
+			if created < cutoff {
+				hitCutoff = true // 降序翻页：触窗口下界，后续页只会更旧
+				continue
+			}
+			pid, perr := ParseSnowflakeID(p.GetPostId(), "post_id")
+			if perr != nil {
+				c.log.Warn("skip malformed backfill post_id", "author_id", authorID,
+					"post_id", p.GetPostId(), "error", perr)
+				continue
+			}
+			entries = append(entries, cache.TimelineEntry{PostID: pid.Int64(), CreatedAt: created})
+			if len(entries) >= c.backfillLimit {
+				return entries, nil // 触达回填上限（取数熸断）
+			}
+		}
+		if hitCutoff || len(posts) == 0 || resp.Msg.GetCursor() == nil {
+			return entries, nil // 触窗/空页/翻页到底
+		}
+		cursor = resp.Msg.GetCursor()
+	}
 }
 
 // shouldAppendToCache 防抖动判定（①②③）：返回是否经发件箱缓存供给。

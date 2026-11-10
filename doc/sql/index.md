@@ -188,7 +188,7 @@ WHERE email = ?   -- 注册查重 / 登录取凭证
 
 ---
 
-### posts（1 个索引，`004_create_post_tables.sql`）
+### posts（2 个索引，`004_create_post_tables.sql`）
 
 #### 10. `idx_posts_author_created` — 作者帖子游标分页
 
@@ -202,13 +202,29 @@ ON posts (author_id, created_at DESC)
 WHERE author_id = ? AND created_at < ? [AND status = ?] ORDER BY created_at DESC LIMIT ?
 ```
 
-**依据**：作者维度游标分页是帖子流的核心查询。`author_id` 等值过滤占最左前缀；`created_at DESC` 同时承担范围过滤（`< ?` 游标）与排序，B-tree 一索引两用，避免全表扫描和 filesort。`GetPublishedPostsByAuthor` 额外带 `status` 等值过滤时仍走同一索引（扫描时行过滤）；若该查询成为热点，可升级为 `(author_id, status, created_at DESC)` 复合索引，当前遵循"不冗余"原则不预建。
+**依据**：作者维度游标分页是帖子流的核心查询。`author_id` 等值过滤占最左前缀；`created_at DESC` 同时承担范围过滤（`< ?` 游标）与排序，B-tree 一索引两用，避免全表扫描和 filesort。`GetPublishedPostsByAuthor` 额外带 `status` 等值过滤时仍走同一索引（扫描时行过滤）；若该查询成为热点，可升级为 `(author_id, status, created_at DESC)` 复合索引，当前遵循“不冗余”原则不预建。
+
+---
+
+#### 11. `idx_posts_created_at` — 热池候选窗口扫描
+
+```sql
+ON posts (created_at)
+```
+
+**对应代码**：`repo.ListHotCandidates()`（热池维护器每周期全量扫窗口候选）
+
+```go
+WHERE status = PUBLISHED AND created_at > ? ORDER BY id
+```
+
+**依据**：热池重建每 `hot.refresh_interval`（10 分钟）扫一次 7 天窗口候选。`created_at` 范围过滤走 B-tree 避免全表扫描；`status` 区分度低（PUBLISHED 占绝大多数）不入索引，扫描时行过滤即可——复合索引收益不足反而增写放大。
 
 ---
 
 ### post_medias（1 个索引，`004_create_post_tables.sql`）
 
-#### 11. `idx_post_medias_post_id` — 帖子媒体关联查询 / 删除
+#### 12. `idx_post_medias_post_id` — 帖子媒体关联查询 / 删除
 
 ```sql
 ON post_medias (post_id)
@@ -235,7 +251,7 @@ WHERE post_id = ?   -- 或 WHERE post_id IN (...)
 
 > `user_follows` 是全库唯一建 DB 级外键的表（其余表沿用应用层一致性约定）——关注关系对用户行强归属且注销时必须级联清理，交给 DB 保证。
 
-#### 12. `idx_user_follows_fan_following` — 防重复关注 + 关注列表
+#### 13. `idx_user_follows_fan_following` — 防重复关注 + 关注列表
 
 ```sql
 ON user_follows (fan_id, following_id)  -- UNIQUE
@@ -252,7 +268,7 @@ WHERE fan_id = ?                        -- "我关注的人"列表（最左前�
 
 ---
 
-#### 13. `idx_user_follows_following_id` — 粉丝列表
+#### 14. `idx_user_follows_following_id` — 粉丝列表
 
 ```sql
 ON user_follows (following_id)
@@ -272,7 +288,7 @@ WHERE following_id = ?   -- "我的粉丝"列表
 
 ### fanout_timelines（2 个索引，`009_create_fanout_tables.sql`）
 
-#### 14. `idx_fanout_timelines_uid_cursor` — 收件箱 keyset 分页
+#### 15. `idx_fanout_timelines_uid_cursor` — 收件箱 keyset 分页
 
 ```sql
 ON fanout_timelines (uid, post_created_at DESC, post_id DESC)
@@ -288,7 +304,7 @@ ORDER BY post_created_at DESC, post_id DESC LIMIT ?
 **依据**：关注流核心读路径。uid 等值列在最左，后接游标元组 (post_created_at, post_id)（即帖子的
 (created_at, id)，与 pull 路径共享游标空间），索引序与排序序一致，keyset 翻页免 filesort。
 
-#### 15. `idx_fanout_timelines_post_created_at` — 保留期清理
+#### 16. `idx_fanout_timelines_post_created_at` — 保留期清理
 
 ```sql
 ON fanout_timelines (post_created_at)
@@ -312,7 +328,7 @@ WHERE ctid IN (
 
 ### post_comments（3 个索引，`010_create_post_comment_tables.sql`）
 
-#### 16. `idx_post_comments_post_root` — 帖子一级评论游标分页
+#### 17. `idx_post_comments_post_root` — 帖子一级评论游标分页
 
 ```sql
 ON post_comments (post_id, root_id, created_at DESC)
@@ -330,7 +346,7 @@ ORDER BY created_at DESC LIMIT ?
 
 ---
 
-#### 17. `idx_post_comments_root` — 楼内回复游标分页 + 级联软删/计数回收
+#### 18. `idx_post_comments_root` — 楼内回复游标分页 + 级联软删/计数回收
 
 ```sql
 ON post_comments (root_id, created_at DESC)
@@ -348,7 +364,7 @@ reply_count 维护。与索引 16 不冗余：16 的最左前缀是 (post_id, ro
 
 ---
 
-#### 18. `idx_post_comments_user` — 用户评论列表（v2 预留）
+#### 19. `idx_post_comments_user` — 用户评论列表（v2 预留）
 
 ```sql
 ON post_comments (user_id, created_at DESC)
@@ -379,14 +395,15 @@ WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
 | 8 | `idx_outbox_subject` | out_box_entries | subject | B-tree | 按主题查询 |
 | 9 | `idx_user_credentials_email` | user_credentials | email | **UNIQUE** | 邮箱唯一约束 / 登录 |
 | 10 | `idx_posts_author_created` | posts | author_id, created_at DESC | B-tree | 作者帖子游标分页 |
-| 11 | `idx_post_medias_post_id` | post_medias | post_id | B-tree | 帖子媒体关联查询/删除 |
-| 12 | `idx_user_follows_fan_following` | user_follows | fan_id, following_id | **UNIQUE** | 防重复关注 + 关注列表 |
-| 13 | `idx_user_follows_following_id` | user_follows | following_id | B-tree | 粉丝列表 |
-| 14 | `idx_fanout_timelines_uid_cursor` | fanout_timelines | uid, post_created_at DESC, post_id DESC | B-tree | 收件箱 keyset 分页 |
-| 15 | `idx_fanout_timelines_post_created_at` | fanout_timelines | post_created_at | B-tree | 保留期清理 |
-| 16 | `idx_post_comments_post_root` | post_comments | post_id, root_id, created_at DESC | B-tree | 一级评论游标分页 |
-| 17 | `idx_post_comments_root` | post_comments | root_id, created_at DESC | B-tree | 楼内回复分页 + 级联软删 |
-| 18 | `idx_post_comments_user` | post_comments | user_id, created_at DESC | B-tree | 用户评论列表（v2 预留） |
+| 11 | `idx_posts_created_at` | posts | created_at | B-tree | 热池候选窗口扫描 |
+| 12 | `idx_post_medias_post_id` | post_medias | post_id | B-tree | 帖子媒体关联查询/删除 |
+| 13 | `idx_user_follows_fan_following` | user_follows | fan_id, following_id | **UNIQUE** | 防重复关注 + 关注列表 |
+| 14 | `idx_user_follows_following_id` | user_follows | following_id | B-tree | 粉丝列表 |
+| 15 | `idx_fanout_timelines_uid_cursor` | fanout_timelines | uid, post_created_at DESC, post_id DESC | B-tree | 收件箱 keyset 分页 |
+| 16 | `idx_fanout_timelines_post_created_at` | fanout_timelines | post_created_at | B-tree | 保留期清理 |
+| 17 | `idx_post_comments_post_root` | post_comments | post_id, root_id, created_at DESC | B-tree | 一级评论游标分页 |
+| 18 | `idx_post_comments_root` | post_comments | root_id, created_at DESC | B-tree | 楼内回复分页 + 级联软删 |
+| 19 | `idx_post_comments_user` | post_comments | user_id, created_at DESC | B-tree | 用户评论列表（v2 预留） |
 
 ## 设计原则
 

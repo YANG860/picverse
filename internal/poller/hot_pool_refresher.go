@@ -103,11 +103,6 @@ func (r *HotPoolRefresher) refreshOnce(ctx context.Context) {
 
 	entries := r.score(cands, start)
 
-	// 保险丝：超 hardCap 按分数截尾（降序尾部先出 = 0 分/低分先出），防事故性巨池
-	if r.hardCap > 0 && len(entries) > r.hardCap {
-		entries = entries[:r.hardCap]
-	}
-
 	if err := r.pool.Rebuild(ctx, entries); err != nil {
 		r.log.Warn("hot pool rebuild failed, retry next round", "error", err)
 		return
@@ -133,6 +128,11 @@ func (r *HotPoolRefresher) score(cands []discovermodels.HotCandidate, now time.T
 		entries = append(entries, cache.HotEntry{PostID: c.PostID, AuthorID: c.AuthorID, Score: sc})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Score > entries[j].Score })
+
+	// 保险丝：超 hardCap 按分数截尾（降序尾部先出 = 0 分/低分先出），防事故性巨池
+	if r.hardCap > 0 && len(entries) > r.hardCap {
+		entries = entries[:r.hardCap]
+	}
 
 	return entries
 }

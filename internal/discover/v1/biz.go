@@ -30,7 +30,7 @@ type DiscoverUsecase interface {
 	GetFollowingFeed(ctx context.Context, req *discoverv1.GetFollowingFeedRequest) (*discoverv1.GetFollowingFeedResponse, error)
 	// GetHotPosts 热榜取数：热池全序翻页（热度降序，offset 游标；榜单语义，不做 seen/个性化）
 	GetHotPosts(ctx context.Context, req *discoverv1.GetHotPostsRequest) (*discoverv1.GetHotPostsResponse, error)
-	// GetRecommendFeed 推荐流取数：热池候选 + seen 去重 + 同作者打散 + 探索位
+	// GetRecommendFeed 推荐流取数：热池候选 + 两层优先（未曝光正文 → 已曝光 LRS 补位）+ 同作者打散 + 探索位
 	GetRecommendFeed(ctx context.Context, req *discoverv1.GetRecommendFeedRequest) (*discoverv1.GetRecommendFeedResponse, error)
 	// SearchPosts 帖子搜索：检索 Meili posts 索引，综合/最新双排序，offset 游标
 	SearchPosts(ctx context.Context, req *discoverv1.SearchPostsRequest) (*discoverv1.SearchPostsResponse, error)
@@ -191,11 +191,18 @@ func (u *DiscoverUsecaseImpl) GetHotPosts(ctx context.Context, req *discoverv1.G
 	return resp, nil
 }
 
-// GetRecommendFeed 推荐流取数：热池候选 + seen 去重 + 同作者打散 + 探索位。
-// 游标 = offset（扫描位置）。**短取 ≠ 到底**（seen/打散跳候选，产出 < limit 只是本页不满）：
+// seenCandidate 已曝光补位候选（含曝光时刻，LRS 排序输入：最久未曝光优先）
+type seenCandidate struct {
+	cache.HotEntry
+	seenAt float64 // 曝光时刻（unix 毫秒，SeenCache score）
+}
+
+// GetRecommendFeed 推荐流取数：热池候选 + 两层优先（未曝光正文 → 已曝光 LRS 补位）+ 同作者打散 + 探索位。
+// 已曝光降权不剔除：未曝光不足时按最久未曝光优先（LRS）复推补满，复推重记刷新曝光时刻自然轮换，
+// 恒有内容可看。游标 = offset（扫描位置）。**短取 ≠ 到底**（打散/配额跳候选，产出 < limit 只是本页不满）：
 // 批内消费位置决定推进——批内未用尽/批满续游标；批用尽且批短（扫到池尾）才是到底（游标置空）。
 // 容错：候选/seen 读写失败整体失败重试（seen 失败不当"未曝光"防重复、不丢记账防再推荐）；
-// 探索位采样失败降级跳过（非红线）；产出顺序 = 打散后正文 + 探索位页尾
+// 探索位采样失败降级跳过（非红线）；产出顺序 = 打散正文（未曝光 → 已曝光补位）+ 探索位页尾
 func (u *DiscoverUsecaseImpl) GetRecommendFeed(ctx context.Context, req *discoverv1.GetRecommendFeedRequest) (*discoverv1.GetRecommendFeedResponse, error) {
 	uid, err := strconv.ParseInt(req.GetUid(), 10, 64)
 	if err != nil || uid <= 0 {
@@ -218,15 +225,15 @@ func (u *DiscoverUsecaseImpl) GetRecommendFeed(ctx context.Context, req *discove
 		return &discoverv1.GetRecommendFeedResponse{}, nil // 到底（空页空游标）
 	}
 
-	// 2. seen 过滤（失败整体重试，不当"未曝光"）
+	// 2. seen 曝光时刻查询（失败整体重试，不当"未曝光"；时刻供补位层 LRS 排序）
 	ids := make([]int64, len(cands))
 	for i, c := range cands {
 		ids[i] = c.PostID
 	}
-	seen, err := u.Seen.Filter(ctx, uid, ids)
+	scores, err := u.Seen.Scores(ctx, uid, ids)
 	if err != nil {
 		// 底层故障（Redis）走连接层 error，不进业务 fail/err
-		return nil, fmt.Errorf("recommend seen filter failed (uid %d): %w", uid, err)
+		return nil, fmt.Errorf("recommend seen scores failed (uid %d): %w", uid, err)
 	}
 
 	// 3. 探索位配额（页内混入，页大小稳定 = limit）；正文配额 = limit - exploreN
@@ -236,21 +243,27 @@ func (u *DiscoverUsecaseImpl) GetRecommendFeed(ctx context.Context, req *discove
 	}
 	quota := limit - exploreN
 
-	// 4. 顺序收集新鲜候选至正文配额，记录批内消费位置（已曝光跳过也算消费——游标精确推进不漏）
+	// 4. 分层收集：A 层未曝光（批内热度序取至正文配额）+ 已曝光补位候选（降权不剔除）。
+	//    消费位置 = 扫描位置：已曝光候选被消费（产出或跳过均可接受——复推是兜底非承诺）；
+	//    未曝光永不被游标跳过（配额满后遇未曝光即停，留给下页，宁缓不漏）
 	fresh := make([]cache.HotEntry, 0, quota)
+	var repeatPool []seenCandidate
 	consumed := 0
 	for i, c := range cands {
-		consumed = i + 1
-		if seen[i] {
+		if scores[i].Exists {
+			repeatPool = append(repeatPool, seenCandidate{HotEntry: c, seenAt: scores[i].Score})
+			consumed = i + 1
 			continue
 		}
-		fresh = append(fresh, c)
 		if len(fresh) == quota {
-			break
+			break // 未曝光但正文配额已满：本位置起留给下页
 		}
+		fresh = append(fresh, c)
+		consumed = i + 1
 	}
 
-	// 5. 同作者打散（滑窗内同作者 ≤ 1）+ 探索位（随机采样过 seen、去本页与互相重复）
+	// 5. 同作者打散（滑窗内同作者 ≤ 1）+ 探索位（随机采样过 seen、去本页与互相重复；
+	//    探索位 = 发现新内容仍只取未曝光，缺位由已曝光补位补满）
 	scatterEntries(fresh, u.recommendScatterWindow)
 	explore, err := u.exploreEntries(ctx, uid, fresh, exploreN)
 	if err != nil {
@@ -258,8 +271,22 @@ func (u *DiscoverUsecaseImpl) GetRecommendFeed(ctx context.Context, req *discove
 		return nil, fmt.Errorf("recommend explore failed (uid %d): %w", uid, err)
 	}
 
-	// 6. 产出 + 曝光记账（失败整体重试，不丢记账）
-	out := append(fresh, explore...)
+	// 6. 已曝光补位（LRS：最久未曝光优先）：正文/探索位不足 limit 时补满，恒有内容可看。
+	//    与正文/探索位天然不相交（未曝光 ⊥ 已曝光）；层内打散保持页内节奏
+	repeat := make([]cache.HotEntry, 0, limit-len(fresh)-len(explore))
+	sort.SliceStable(repeatPool, func(i, j int) bool { return repeatPool[i].seenAt < repeatPool[j].seenAt })
+	for _, sc := range repeatPool {
+		if len(fresh)+len(repeat)+len(explore) == limit {
+			break
+		}
+		repeat = append(repeat, sc.HotEntry)
+	}
+	scatterEntries(repeat, u.recommendScatterWindow)
+
+	// 7. 产出（正文 + 已曝光补位 + 探索位页尾）+ 曝光记账（失败整体重试，不丢记账）；
+	//    复推帖重记 = 刷新曝光时刻 → LRS 序自然沉底（轮换）
+	out := append(fresh, repeat...)
+	out = append(out, explore...)
 	outIDs := make([]int64, len(out))
 	for i, e := range out {
 		outIDs[i] = e.PostID
@@ -273,7 +300,7 @@ func (u *DiscoverUsecaseImpl) GetRecommendFeed(ctx context.Context, req *discove
 	for i, e := range out {
 		resp.PostIds[i] = strconv.FormatInt(e.PostID, 10)
 	}
-	// 7. 游标推进：批内未用尽或批满 → 续；批用尽且批短（池尾扫完）→ 到底（游标置空）
+	// 8. 游标推进：批内未用尽或批满 → 续；批用尽且批短（池尾扫完）→ 到底（游标置空）
 	if consumed < len(cands) || len(cands) == scanBatch {
 		resp.Cursor = utils.NewOffsetCursor(int64(offset+consumed), limit64)
 	}

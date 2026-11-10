@@ -9,7 +9,7 @@
 - discover 只输出 `post_ids` / 排序信息（`proto/discover/v1/requests.proto`，内部接口，BFF 调用）；
   可见性过滤与 `PostCard` 组装收敛在 BFF（复用 SearchPosts 的回查组装路径）。
 - `SearchPosts`：Meilisearch 双排序（综合/最新），offset 游标。
-- `GetHotPosts`：热榜（热池全序翻页）；`GetRecommendFeed`：推荐流（热池候选 + seen 去重 + 打散 + 探索位）。
+- `GetHotPosts`：热榜（热池全序翻页）；`GetRecommendFeed`：推荐流（热池候选 + seen 降权补位 + 打散 + 探索位）。
   热池（`rn:v1:hot:posts`）的入池/维护/热度分见 `plan_recommend_hot.md`（施工计划，落地部分如下）。
 
 ## GetFollowingFeed（关注流）
@@ -85,10 +85,15 @@ proto：游标为空即到底（末页可带数据））。删帖行不剔除（
 
 - **热榜 `GetHotPosts`**：`HotPool.TopN`（热度降序，offset 游标），短取即到底（池内全序、
   不剔除已删——BFF 过滤兜底）；不做 seen/个性化（榜单 = 可重复看的排行）。
-- **推荐流 `GetRecommendFeed`**：候选扫描（`limit × scan_batch_factor` 批次）→ `SeenCache.Filter`
-  去重 → 同作者打散（滑窗 `scatter_window` 内同作者 ≤ 1）→ 探索位（`explore_ratio` 比例随机采样，
-  过 seen、去本页重复）→ 曝光记账（`SeenCache.Mark`）。
-  **短取 ≠ 到底**（seen/打散跳候选）：批内消费位置推进游标，批用尽且批短（扫到池尾）才是到底。
+- **推荐流 `GetRecommendFeed`**：候选扫描（`limit × scan_batch_factor` 批次）→ 两层优先收集：
+  未曝光正文（批内热度序取至正文配额）→ 已曝光补位（**降权不剔除**：不足时按最久未曝光优先（LRS）
+  复推补满，恒有内容可看）→ 同作者打散（滑窗 `scatter_window` 内同作者 ≤ 1，层内各自打散）→
+  探索位（`explore_ratio` 比例随机采样，过 seen、去本页重复；只取未曝光，缺位由已曝光补位补满）→
+  曝光记账（`SeenCache.Mark`；**复推重记刷新曝光时刻** → 刚复推的 LRS 序沉底，自然轮换）。
+  产出顺序 = 打散正文（未曝光 → 已曝光补位）+ 探索位页尾。
+  **短取 ≠ 到底**（打散/配额跳候选）：批内消费位置推进游标——已曝光候选被消费（产出或跳过均可，
+  复推是兜底非承诺）；**未曝光永不被游标跳过**（正文配额满后遇未曝光即停，留给下页，宁缓不漏）；
+  批用尽且批短（扫到池尾）才是到底（游标置空）。
   容错：候选/seen 失败整体重试（seen 失败不当"未曝光"防重复、不丢记账）；探索位采样失败降级跳过。
 - 发帖钩子：`FanoutConsumer` 发布分流后 `HotPool.Add`（0 分占位，新帖秒级可被探索位采样；
   失败 Warn 降级不阻塞发布主链路）。
@@ -98,7 +103,7 @@ proto：游标为空即到底（末页可带数据））。删帖行不剔除（
 ```
 PublishPost 消息 → 取帖（PUBLISHED 校验）→ GetUserProfile 取粉丝数
   → supplyViaCache 判定（防抖动三分支）
-      → 是：AuthorTimelineCache.Append
+      → 是：[晋升回填：缓存 key 缺失时补承诺窗口历史，见下节] → AuthorTimelineCache.Append
       → 否：GetFollowers 全量分页 → FanoutRepo.WriteInbox（幂等 ON CONFLICT）
 ```
 
@@ -122,6 +127,26 @@ PublishPost 消息 → 取帖（PUBLISHED 校验）→ GetUserProfile 取粉丝�
 - 语义 = 加速层：DB 仍是事实源；key 存在性兼作 pull 分流判据（见上）。
 - 不做删帖失效（与收件箱同口径，下游过滤兜底）。
 
+### 晋升回填（大V缓存补窗口历史）
+
+缓存写入只发生在发帖时刻——作者晋升前的帖子不在缓存（在老粉丝收件箱行里），新粉丝 pull 不到。
+为使“缓存 = 窗口内全量”对晋升前帖子同样成立，`FanoutConsumer` 在大V供给路追加当前帖前判定
+缓存 key 存在性（与读侧分流同源判据，`AuthorTimelineCache.Exists`）：
+
+- **key 缺失**（首升 / 标识过期后重升 / 缓存丢失自愈——下次发帖即触发）→ 取作者承诺窗口内
+  已发布帖子（`ViewPostByAuthor` 翻页，过滤 PUBLISHED + `created_at ≥ now − fanout.retention`，
+  上限 `fanout.backfill_limit`）→ `BulkAppend` 单命令原子回填（防部分写入造洞，重投可安全重触发）
+  → 再追加当前帖；
+- **key 已在**（正常大V发帖路径）→ 直接追加，零额外开销。
+
+失败语义（回填是补给非红线，当前帖供给线是红线）：瞬时错误且非末次投递 → RETRY 重投
+（回填先于追加，重投时 key 未建仍可重触发）；永久错误 / 业务终态 / 重试耗尽（`DeliveredFrom` ≥
+`max_retry`）→ 降级跳过回填，主链路继续追加（宁重不漏优先于历史完整）。老粉丝不受影响
+（收件箱路供给），双路重复由归并 `post_id` 去重兕底。
+
+单位口径：发件箱缓存 score = `created_at` = unix 毫秒（与收件箱 `post_created_at` / 归并游标
+一致），时间截尾 cutoff 同为毫秒。
+
 ### 收件箱（`fanout_timelines`，sql/009）
 
 复合主键 `(uid, post_id)`（扇出幂等：ON CONFLICT DO NOTHING），游标列 `(post_created_at, post_id)`
@@ -139,4 +164,5 @@ PublishPost 消息 → 取帖（PUBLISHED 校验）→ GetUserProfile 取粉丝�
 - `cmd/gen` `Discover` 装配集注入 `NewFanoutRepo`；`FanoutConsumer` 持 `FanoutRepo`/`AuthorTimelineCache`，
   `DiscoverIndexConsumer` 持 `MeiliRepo`。
 - 配置：`config.yaml` `bigv.promote_followers` / `bigv.mark_ttl`；
+  `fanout.retention`（同为回填窗口）/ `fanout.backfill_limit`（回填取数熸断）；
   `consumer.discover.index/fanout`（各自 durable 名与 `max_retry`）。
