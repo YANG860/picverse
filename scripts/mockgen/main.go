@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,29 +45,30 @@ type postPlan struct {
 }
 
 type options struct {
-	bff         string
-	users       int
-	posts       int
-	q           string
-	categories  string
-	purity      string
-	atleast     string
-	ratios      string
-	sorting     string
-	seed        string
-	source      string // 图片来源：full/large/small
-	apiKey      string
-	apiKeyFile  string // API key 文件（gitignored；flag > 环境变量 > 文件）
-	minioDirect string // 直传直连源站 MinIO（host:port，绕过 CDN 慢链路）
-	cacheDir    string
-	statePath   string
-	concurrency int
-	maxDim      int  // 上传前压图的长边上限（适配慢链路下的 consumer 上传守卫窗口）
-	quality     int  // 压图 JPEG 质量
-	tags        bool // 抓取详情接口补 tags（每帖 1 次 API 调用）
-	dryRun      bool
-	interact    bool
-	interactCfg interactConfig
+	bff          string
+	users        int
+	posts        int
+	q            string
+	categories   string
+	purity       string
+	atleast      string
+	ratios       string
+	sorting      string
+	seed         string
+	source       string // 图片来源：full/large/small
+	apiKey       string
+	apiKeyFile   string // API key 文件（gitignored；flag > 环境变量 > 文件）
+	minioDirect  string // 直传直连源站 MinIO（host:port，绕过 CDN 慢链路）
+	accountsPath string // 测试账号清单落盘路径（登录测试用）
+	cacheDir     string
+	statePath    string
+	concurrency  int
+	maxDim       int  // 上传前压图的长边上限（适配慢链路下的 consumer 上传守卫窗口）
+	quality      int  // 压图 JPEG 质量
+	tags         bool // 抓取详情接口补 tags（每帖 1 次 API 调用）
+	dryRun       bool
+	interact     bool
+	interactCfg  interactConfig
 }
 
 func parseOptions() options {
@@ -85,6 +87,7 @@ func parseOptions() options {
 	flag.StringVar(&o.apiKey, "apikey", "", "wallhaven API key（默认读环境变量 WALLHAVEN_API_KEY，再读 -apikey-file）")
 	flag.StringVar(&o.apiKeyFile, "apikey-file", "./tmp/mockgen/wallhaven.key", "wallhaven API key 文件（gitignored，避免凭据入库）")
 	flag.StringVar(&o.minioDirect, "minio-direct", "", "直传直连源站 MinIO 地址 host:port（如 192.0.2.20:9000；绕过 CDN 慢链路，Host 头保持签名域名）")
+	flag.StringVar(&o.accountsPath, "accounts", "./tmp/mockgen/accounts.csv", "测试账号清单输出路径（email/name/uid/password）")
 	flag.StringVar(&o.cacheDir, "cache", "./tmp/mockgen/cache", "抓取缓存目录（图片 + 详情 JSON）")
 	flag.StringVar(&o.statePath, "state", "./tmp/mockgen/state.json", "注入进度状态文件（断点续跑）")
 	flag.IntVar(&o.concurrency, "concurrency", 6, "并发 worker 数（上传+发布流水线）")
@@ -93,9 +96,9 @@ func parseOptions() options {
 	flag.BoolVar(&o.tags, "tags", true, "抓详情接口补 tags（关掉提速约 12 分钟，metadata 无 tags）")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "只抓取 wallhaven 素材，不注入 BFF")
 	flag.BoolVar(&o.interact, "interactions", true, "注入互动数据（关注/点赞/收藏/评论）")
-	flag.IntVar(&o.interactCfg.Follows, "follows", 4, "每用户随机关注数")
-	flag.IntVar(&o.interactCfg.Likes, "likes", 6, "每帖随机点赞用户数")
-	flag.IntVar(&o.interactCfg.Favourites, "favourites", 2, "每帖随机收藏用户数")
+	flag.IntVar(&o.interactCfg.Follows, "follows", 8, "每用户随机关注数")
+	flag.IntVar(&o.interactCfg.Likes, "likes", 12, "每帖随机点赞用户数（不重复用户）")
+	flag.IntVar(&o.interactCfg.Favourites, "favourites", 5, "每帖随机收藏用户数（不重复用户；人均远低于收藏夹上限 1000）")
 	flag.IntVar(&o.interactCfg.Comments, "comments", 3, "每帖一级评论数")
 	flag.IntVar(&o.interactCfg.Replies, "replies", 1, "每帖楼中楼回复数")
 	flag.Parse()
@@ -268,8 +271,13 @@ func buildPlans(rng *mrand.Rand, wallpapers []whWallpaper, users int) ([]*postPl
 	return plans, nil
 }
 
-// ensureUsers 补足用户数并建立会话（已注册直接登录，断点续跑幂等）
-func ensureUsers(ctx context.Context, client bffv1connect.BFFServiceClient, st *mockState, o options, rng *mrand.Rand) ([]*bffSession, error) {
+// avatarSize 头像派生尺寸（256px 供 consumer 生成 216 展示变体，避免上采样）
+const avatarSize = 256
+
+// ensureUsers 补足用户数并建立会话（已注册直接登录，断点续跑幂等），
+// 并补齐用户资料：简介 + 头像（AvatarSet 幂等，重跑不重复上传）
+func ensureUsers(ctx context.Context, client bffv1connect.BFFServiceClient, st *mockState, o options,
+	rng *mrand.Rand, images map[string]*cachedImage, wallpapers []whWallpaper) ([]*bffSession, error) {
 	for i := len(st.Users); i < o.users; i++ {
 		st.Users = append(st.Users, &userState{
 			Email: fmt.Sprintf("mockgen-%d-%s@mock.local", i, o.seed),
@@ -277,7 +285,7 @@ func ensureUsers(ctx context.Context, client bffv1connect.BFFServiceClient, st *
 		})
 	}
 	sessions := make([]*bffSession, 0, len(st.Users))
-	for _, us := range st.Users {
+	for i, us := range st.Users {
 		s, err := ensureSession(ctx, client, us)
 		if err != nil {
 			return nil, err
@@ -287,12 +295,48 @@ func ensureUsers(ctx context.Context, client bffv1connect.BFFServiceClient, st *
 		if err := s.updateBio(ctx, bioFor(us.Email)); err != nil {
 			fmt.Printf("警告: 用户 %s 简介写入失败: %v\n", us.Email, err)
 		}
+		// 头像：素材图中心裁方 → 上传资产 → 挂载（失败不阻断，下轮重跑补齐）
+		if !us.AvatarSet {
+			if err := assignAvatar(ctx, s, us, st, o, images, wallpapers, i); err != nil {
+				fmt.Printf("警告: 用户 %s 头像设置失败（下轮重跑补齐）: %v\n", us.Email, err)
+			}
+		}
 		sessions = append(sessions, s)
 	}
 	if err := st.save(); err != nil {
 		return nil, err
 	}
 	return sessions, nil
+}
+
+// assignAvatar 头像链路：素材图中心裁方 256px → 上传资产 → UpdateMyAvatar 挂载
+func assignAvatar(ctx context.Context, s *bffSession, us *userState, st *mockState, o options,
+	images map[string]*cachedImage, wallpapers []whWallpaper, idx int) error {
+	if len(wallpapers) == 0 {
+		return fmt.Errorf("无可用素材图")
+	}
+	wp := wallpapers[idx%len(wallpapers)]
+	src := images[wp.ID]
+	if src == nil {
+		return fmt.Errorf("头像源图 %s 未就绪", wp.ID)
+	}
+	av, err := makeAvatar(src, o.cacheDir, avatarSize)
+	if err != nil {
+		return err
+	}
+	assetID, err := s.uploadImage(ctx, av)
+	if err != nil {
+		return err
+	}
+	if err := s.setAvatar(ctx, assetID); err != nil {
+		return err
+	}
+	us.AvatarSet = true
+	if err := st.save(); err != nil {
+		return fmt.Errorf("头像已挂载但进度落盘失败: %w", err)
+	}
+	fmt.Printf("  头像 %s ← 素材 %s（%dx%d）\n", us.Email, wp.ID, av.Width, av.Height)
+	return nil
 }
 
 // injectPosts 并发灌注帖子：上传图片 → 建草稿 → 发布 → 等 PUBLISHED，逐帖落盘进度
@@ -412,16 +456,27 @@ func main() {
 	images, dlFailed := downloadAll(ctx, wh, o, wallpapers)
 	fmt.Printf("图片就绪 %d / %d（失败 %d）\n", len(images), len(wallpapers), dlFailed)
 
-	// ---- 2. 建立用户会话（注册/登录）----
+	// ---- 2. 建立用户会话（注册/登录）+ 落盘测试账号清单 ----
 	client := bffv1connect.NewBFFServiceClient(http.DefaultClient, o.bff)
 	fmt.Printf("== 建立 %d 个 mock 用户会话（bff=%s）==\n", o.users, o.bff)
-	sessions, err := ensureUsers(ctx, client, st, o, rng)
+	sessions, err := ensureUsers(ctx, client, st, o, rng, images, wallpapers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "建立用户会话失败:", err)
 		os.Exit(1)
 	}
+	if err := writeAccounts(o.accountsPath, st); err != nil {
+		fmt.Println("警告: 测试账号清单落盘失败:", err)
+	}
 
-	// ---- 3. 生成计划并灌注帖子（预算 = 目标数 - 已发布数，未发布项自动重试）----
+	// ---- 3. 先注入关注关系（必须先于发帖）----
+	// fanout 在发布时把帖子推进当时已有粉丝的收件箱，先关注后发帖关注流才有内容
+	if o.interact {
+		fmt.Printf("== 注入关注关系：每用户 %d 个（先于发帖，保证关注流可测）==\n", o.interactCfg.Follows)
+		fs := runFollows(ctx, rng, o.interactCfg, sessions)
+		fmt.Printf("关注完成：新增 %d（失败 %d）\n", fs.Follows, fs.Errors)
+	}
+
+	// ---- 4. 生成计划并灌注帖子（预算 = 目标数 - 已发布数，未发布项自动重试）----
 	plans, err := buildPlans(rng, wallpapers, o.users)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "生成灌注计划失败:", err)
@@ -446,24 +501,51 @@ func main() {
 	newPosts, failed := injectPosts(ctx, o, st, sessions, todo, images)
 	fmt.Printf("本次发布成功 %d，失败 %d\n", len(newPosts), failed)
 
-	// ---- 4. 互动数据（关注/点赞/收藏/评论）----
+	// ---- 5. 帖子互动（点赞/收藏/评论/楼中楼）----
 	if o.interact {
 		postIDs, whIDs := st.pendingInteractPostIDs()
-		fmt.Printf("== 注入互动数据：帖子 %d 个，关注 %d/用户 ==\n", len(postIDs), o.interactCfg.Follows)
-		stats := runInteractions(ctx, rng, o.interactCfg, sessions, postIDs)
-		fmt.Printf("互动完成：关注 %d 点赞 %d 收藏 %d 评论 %d 回复 %d（失败 %d）\n",
-			stats.Follows, stats.Likes, stats.Favourites, stats.Comments, stats.Replies, stats.Errors)
+		fmt.Printf("== 注入帖子互动：帖子 %d 个 ==\n", len(postIDs))
+		stats := runPostInteractions(ctx, rng, o.interactCfg, sessions, postIDs)
+		fmt.Printf("互动完成：点赞 %d 收藏 %d 评论 %d 回复 %d（失败 %d）\n",
+			stats.Likes, stats.Favourites, stats.Comments, stats.Replies, stats.Errors)
 		if err := st.markInteracted(whIDs); err != nil {
 			fmt.Println("警告: 互动进度落盘失败（重跑会重复灌评论）:", err)
 		}
 	}
 
-	// ---- 5. 汇总 ----
+	// ---- 6. 汇总 ----
 	fmt.Println("== 完成 ==")
 	fmt.Printf("用户 %d，帖子 %d/%d，状态文件 %s\n", len(st.Users), len(st.publishedPostIDs()), o.posts, o.statePath)
+	fmt.Printf("测试账号清单：%s（统一密码 %s），样例：\n", o.accountsPath, mockPassword)
+	for i, us := range st.Users {
+		if i >= 3 {
+			break
+		}
+		fmt.Printf("  %s  %s（uid=%s）\n", us.Email, us.Name, us.UID)
+	}
 	if failed > 0 {
 		fmt.Println("注意：存在失败项，重跑同一命令可自动补齐（幂等）")
 	}
+}
+
+// writeAccounts 落盘测试账号清单（CSV，便于登录测试复制）；密码统一、仅测试环境使用
+func writeAccounts(path string, st *mockState) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# mockgen 测试账号清单（生成于 %s）；统一密码 %s，仅供测试环境登录\n",
+		time.Now().Format("2006-01-02 15:04:05"), mockPassword)
+	b.WriteString("email,name,uid,password\n")
+	st.mu.Lock()
+	for _, u := range st.Users {
+		fmt.Fprintf(&b, "%s,%s,%s,%s\n", u.Email, u.Name, u.UID, mockPassword)
+	}
+	st.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("创建账号清单目录 %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("写入账号清单 %s: %w", path, err)
+	}
+	return nil
 }
 
 // downloadAll 并发下载 wallhaven 图片（API 之外的 CDN 流量），返回就绪图片与失败数

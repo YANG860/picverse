@@ -39,7 +39,7 @@ func TestPresignEndpointResolution(t *testing.T) {
 		{
 			name: "配 public_endpoint + https：签名走对外域名",
 			s3: config.S3Config{
-				Endpoint: "106.53.172.186:9000", UseSSL: false, Bucket: "rednote",
+				Endpoint: "192.0.2.10:9000", UseSSL: false, Bucket: "rednote",
 				PublicEndpoint: "media.picverse.site", PublicUseSSL: true,
 			},
 			wantEndpoint: "media.picverse.site",
@@ -48,7 +48,7 @@ func TestPresignEndpointResolution(t *testing.T) {
 		{
 			name: "public_endpoint 省略协议差异（仅域名不同）",
 			s3: config.S3Config{
-				Endpoint: "106.53.172.186:9000", UseSSL: false, Bucket: "rednote",
+				Endpoint: "192.0.2.10:9000", UseSSL: false, Bucket: "rednote",
 				PublicEndpoint: "media.picverse.site", PublicUseSSL: false,
 			},
 			wantEndpoint: "media.picverse.site",
@@ -68,7 +68,7 @@ func TestPresignEndpointResolution(t *testing.T) {
 // （SigV4 的 canonical host 参与签名，事后替换 URL host 会使签名失效 —— 这正是必须用独立 presign client 的原因）
 func TestPresignedPutURL_HostIsPublicEndpoint(t *testing.T) {
 	c := newTestClient(t, config.S3Config{
-		Endpoint: "106.53.172.186:9000", UseSSL: false, Bucket: "rednote",
+		Endpoint: "192.0.2.10:9000", UseSSL: false, Bucket: "rednote",
 		PublicEndpoint: "media.picverse.site", PublicUseSSL: true,
 		Region: "us-east-1",
 	})
@@ -77,7 +77,7 @@ func TestPresignedPutURL_HostIsPublicEndpoint(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(res.URL, "https://media.picverse.site/rednote/uploads/1/origin.jpg?"), res.URL)
 	assert.Contains(t, res.URL, "X-Amz-Signature=", "对外域名下仍须是有效 SigV4 签名")
-	assert.NotContains(t, res.URL, "106.53.172.186", "签名 host 不得泄露内网 endpoint")
+	assert.NotContains(t, res.URL, "192.0.2.10", "签名 host 不得泄露内网 endpoint")
 }
 
 // TestPresignedGetURL_FallbackToEndpoint 未配 public_endpoint 时行为与改造前一致

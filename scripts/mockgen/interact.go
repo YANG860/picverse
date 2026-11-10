@@ -31,20 +31,24 @@ type interactStats struct {
 	Errors     int
 }
 
-// pickUsers 从会话池随机抽 n 个（可重复；互动动作对重复用户幂等，不影响计数正确性）
+// pickUsers 随机抽 n 个不重复用户（互动接口幂等，重复抽样不增计数，必须去重）；
+// n 超池时全量返回
 func pickUsers(rng *rand.Rand, sessions []*bffSession, n int) []*bffSession {
+	if n > len(sessions) {
+		n = len(sessions)
+	}
 	out := make([]*bffSession, 0, n)
-	for i := 0; i < n && len(sessions) > 0; i++ {
-		out = append(out, sessions[rng.Intn(len(sessions))])
+	for _, i := range rng.Perm(len(sessions))[:n] {
+		out = append(out, sessions[i])
 	}
 	return out
 }
 
-// runInteractions 注入关注关系 + 帖子互动；返回成功计数统计
-func runInteractions(ctx context.Context, rng *rand.Rand, cfg interactConfig, sessions []*bffSession, postIDs []string) interactStats {
+// runFollows 关注关系注入（必须在发帖前执行）：fanout 在发布时把帖子推进
+// 当时已有粉丝的收件箱（handlePublishFanout），先关注后发帖，关注流才有内容。
+// 关注接口幂等，重跑不产生重复关系。
+func runFollows(ctx context.Context, rng *rand.Rand, cfg interactConfig, sessions []*bffSession) interactStats {
 	var st interactStats
-
-	// ---- 1. 关注关系：每用户随机关注 cfg.Follows 个他人（跳过自己）----
 	for _, s := range sessions {
 		followed := 0
 		for attempt := 0; attempt < cfg.Follows*3 && followed < cfg.Follows; attempt++ {
@@ -68,8 +72,14 @@ func runInteractions(ctx context.Context, rng *rand.Rand, cfg interactConfig, se
 			st.Follows++
 		}
 	}
+	return st
+}
 
-	// ---- 2. 帖子互动：点赞/收藏/评论/楼中楼 ----
+// runPostInteractions 帖子互动注入（点赞/收藏/评论/楼中楼）；
+// 互动均为幂等接口，失败记录上下文并继续，不中断整体灌注。
+func runPostInteractions(ctx context.Context, rng *rand.Rand, cfg interactConfig, sessions []*bffSession, postIDs []string) interactStats {
+	var st interactStats
+
 	for _, postID := range postIDs {
 		for _, u := range pickUsers(rng, sessions, cfg.Likes) {
 			resp, err := u.client.LikePost(ctx, withBearer(connect.NewRequest(

@@ -86,6 +86,22 @@ func ensureSession(ctx context.Context, client bffv1connect.BFFServiceClient, us
 	return s, nil
 }
 
+// setAvatar 挂载头像资产（BFF 校验归属并维护引用计数；216 变体为头像展示口径，
+// 同 e2e 与默认头像资产的挂载惯例）
+func (s *bffSession) setAvatar(ctx context.Context, assetID string) error {
+	resp, err := s.client.UpdateMyAvatar(ctx, withBearer(connect.NewRequest(
+		&bffv1.UpdateMyAvatarRequest{Avatar: &bffv1.AssetRef{
+			AssetId: assetID, Type: mediav1.MediaFileType_MEDIA_FILE_TYPE_216,
+		}}), s.token))
+	if err != nil {
+		return fmt.Errorf("UpdateMyAvatar(%s) RPC: %w", s.email, err)
+	}
+	if resp.Msg.GetFail() {
+		return bizFail("UpdateMyAvatar("+s.email+")", resp.Msg.GetErr())
+	}
+	return nil
+}
+
 // updateBio 写入用户简介（确定性文案，重跑幂等覆盖）
 func (s *bffSession) updateBio(ctx context.Context, bio string) error {
 	resp, err := s.client.UpdateMyProfile(ctx, withBearer(connect.NewRequest(

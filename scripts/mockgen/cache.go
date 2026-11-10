@@ -180,6 +180,52 @@ func prepareUpload(src *cachedImage, cacheDir string, maxDim, quality int) (*cac
 	return img, nil
 }
 
+// makeAvatar 头像派生：中心裁正方 → 缩放到 size×size → JPEG 重编码（产物缓存，幂等）
+func makeAvatar(src *cachedImage, cacheDir string, size int) (*cachedImage, error) {
+	cachePath := filepath.Join(cacheDir, "avatars", fmt.Sprintf("%s.%d.jpg", src.ID, size))
+	if img, err := inspectImage(src.ID, cachePath); err == nil {
+		return img, nil
+	}
+
+	f, err := os.Open(src.Path)
+	if err != nil {
+		return nil, fmt.Errorf("打开头像源图 %s: %w", src.Path, err)
+	}
+	decoded, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("解码头像源图 %s: %w", src.Path, err)
+	}
+
+	b := decoded.Bounds()
+	side := min(b.Dx(), b.Dy())
+	out := imaging.Resize(imaging.CropCenter(decoded, side, side), size, size, imaging.Lanczos)
+
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		return nil, fmt.Errorf("创建头像缓存目录 %s: %w", filepath.Dir(cachePath), err)
+	}
+	outf, err := os.Create(cachePath)
+	if err != nil {
+		return nil, fmt.Errorf("创建头像产物 %s: %w", cachePath, err)
+	}
+	encErr := imaging.Encode(outf, out, imaging.JPEG, imaging.JPEGQuality(90))
+	closeErr := outf.Close()
+	if encErr != nil {
+		_ = os.Remove(cachePath)
+		return nil, fmt.Errorf("编码头像 %s: %w", cachePath, encErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(cachePath)
+		return nil, fmt.Errorf("关闭头像产物 %s: %w", cachePath, closeErr)
+	}
+	img, err := inspectImage(src.ID, cachePath)
+	if err != nil {
+		_ = os.Remove(cachePath)
+		return nil, err
+	}
+	return img, nil
+}
+
 // ensureImage 下载并缓存 wallhaven 图片；已缓存则直接读取元信息（幂等）。
 // 先落临时文件再按实际格式改扩展名，保证扩展名/MIME/格式枚举三者一致。
 func ensureImage(ctx context.Context, wh *whClient, cacheDir string, w whWallpaper, source string) (*cachedImage, error) {

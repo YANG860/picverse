@@ -13,9 +13,10 @@ import (
 
 // userState 已注册 mock 用户（令牌不落盘，重跑时重新登录换发）
 type userState struct {
-	Email string `json:"email"`
-	Name  string `json:"name"`
-	UID   string `json:"uid"`
+	Email     string `json:"email"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
+	AvatarSet bool   `json:"avatar_set,omitempty"` // 头像已挂载（幂等，重跑不重复上传）
 }
 
 // postState 单帖注入进度（key = wallhaven id，便于溯源）

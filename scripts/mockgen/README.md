@@ -8,19 +8,20 @@ mock 用户 / 帖子 / 互动数据。派生数据（fanout 收件箱、Meili �
 
 ```
 wallhaven /api/v1/search + /api/v1/w/{id}   （45 req/min 限速，图片/详情磁盘缓存）
-   │  下载图片（默认 large 缩略图）
+   │  下载图片（默认 full 原图 → 上传前压至长边 ≤1920）
    ▼
 BFF 全链路（模拟真实客户端）：
-   Register/Login → UploadMedia → 预签名 URL 直传 MinIO → 轮询资产 ACTIVE
+   Register/Login → 简介/头像 → Follow（先于发帖）
+   → UploadMedia → 预签名 URL 直传 MinIO（可直连源站绕过 CDN）→ 轮询资产 ACTIVE
    → CreateDraft（挂资产，首张封面）→ PublishDraft → 轮询帖子 PUBLISHED
-   → 互动：Follow / LikePost / FavouritePost / AddComment / ReplyComment
+   → 帖子互动：LikePost / FavouritePost / AddComment / ReplyComment
 ```
 
 ## 用法
 
 ```bash
-# 全量：50 用户 × 500 帖 + 互动（测试服务器）
-go run ./scripts/mockgen -bff http://192.0.2.10:8084 -users 50 -posts 500
+# 全量：50 用户 × 500 帖 + 头像 + 互动（测试服务器）
+go run ./scripts/mockgen -bff http://192.0.2.10:8084 -minio-direct 192.0.2.20:9000 -users 50 -posts 500
 
 # 只抓素材看看（不写任何状态、不注入）
 go run ./scripts/mockgen -posts 20 -dry-run
@@ -28,6 +29,21 @@ go run ./scripts/mockgen -posts 20 -dry-run
 # 指定搜索条件
 go run ./scripts/mockgen -q "landscape" -categories 100 -atleast 2560x1440 -posts 100
 ```
+
+## 执行顺序（关注先于发帖）
+
+```
+1. 抓取 wallhaven 素材（清单定档 + 图片/详情缓存）
+2. 用户：注册/登录 → 简介 → 头像 → 落盘测试账号清单
+3. 注入关注关系（先于发帖！fanout 在发布时把帖子推进当时已有粉丝的收件箱，
+   先关注后发帖，关注流 GetFollowingFeed 才有内容）
+4. 灌注帖子（上传 → 草稿 → 发布，逐帖落盘）
+5. 帖子互动（点赞/收藏/评论/楼中楼，按 interacted 标记幂等）
+6. 汇总 + 测试账号清单
+```
+
+测试账号清单默认写入 `./tmp/mockgen/accounts.csv`（email/name/uid/password，统一密码，
+运行结束也会打印 3 个样例），直接拿去登录测试即可。
 
 ## 参数
 
@@ -47,16 +63,19 @@ go run ./scripts/mockgen -q "landscape" -categories 100 -atleast 2560x1440 -post
 | `-tags` | `true` | 抓详情接口补 tags（每帖 1 次 API 调用；关掉提速约 12 分钟/500 帖） |
 | `-apikey` | 环境变量 `WALLHAVEN_API_KEY` | wallhaven API key（解锁用户默认过滤器与 nsfw） |
 | `-apikey-file` | `./tmp/mockgen/wallhaven.key` | API key 文件（gitignored；优先级：flag > 环境变量 > 文件） |
+| `-minio-direct` | 空 | 直传直连源站 MinIO 地址（绕过 CDN 慢链路） |
+| `-accounts` | `./tmp/mockgen/accounts.csv` | 测试账号清单输出路径 |
 | `-cache` | `./tmp/mockgen/cache` | 图片 + 详情 JSON 磁盘缓存 |
 | `-state` | `./tmp/mockgen/state.json` | 注入进度（断点续跑） |
 | `-concurrency` | 6 | 上传/发布并发 worker 数 |
 | `-interactions` | `true` | 是否注入互动数据 |
-| `-follows/-likes/-favourites/-comments/-replies` | 4/6/2/3/1 | 互动密度 |
+| `-follows/-likes/-favourites/-comments/-replies` | 8/12/5/3/1 | 互动密度（点赞/收藏按不重复用户抽样；人均收藏远低于上限 1000） |
 | `-dry-run` | `false` | 只抓素材不注入 |
 
 ## 生成的文本信息
 
-- **用户**：中文昵称（形容词+名词池 60×60）、简介池 30 条（确定性按邮箱哈希选池，重跑不抖动）。
+- **用户**：中文昵称（形容词+名词池 60×60）、简介池 30 条（确定性按邮箱哈希选池，重跑不抖动）、
+  **头像**（素材图中心裁方 256px → 上传资产 → 挂载 216 变体，`avatar_set` 幂等）。
 - **帖子**：标题 28 套模板、正文 18 套多段落模板、尾句 30 变体、话题 `#hashtag`（标签+
   分类+氛围/主题，≤6 个）。
 - **metadata（posts.meta_data JSONB）**：wallhaven 原始字段（tags/colors/resolution/
