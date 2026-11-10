@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/color"
 	imagepkg "image/jpeg"
 	"io"
@@ -15,6 +16,7 @@ import (
 	commonv1 "rednote/internal/common/v1"
 	models "rednote/internal/media/models"
 	v1 "rednote/internal/media/v1"
+	"rednote/packages/cms"
 	"rednote/packages/oss"
 
 	"github.com/disintegration/imaging"
@@ -108,7 +110,29 @@ func newUploadMediaConsumer(repo v1.MediaRepository, s3 oss.S3Repo) *MediaConsum
 		MessageLoop: &MessageLoop[*mediav1.MediaMessage]{Consumer: Consumer{log: slog.Default(), maxRetry: 5}},
 		Repo:        repo,
 		S3:          s3,
+		Auditor:     &fakeImageModerator{},
 	}
+}
+
+// fakeImageModerator cms.ImageModerator 测试桩：返回预设结果/错误并记录送审内容；
+// 默认（零值）放行，模拟审核通过
+type fakeImageModerator struct {
+	res      *cms.Result
+	modErr   error
+	gotBytes [][]byte
+	gotIDs   []string
+}
+
+func (f *fakeImageModerator) ModerateImage(_ context.Context, image []byte, opts cms.AuditOpts) (*cms.Result, error) {
+	f.gotBytes = append(f.gotBytes, image)
+	f.gotIDs = append(f.gotIDs, opts.DataID)
+	if f.modErr != nil {
+		return nil, f.modErr
+	}
+	if f.res == nil {
+		return &cms.Result{Suggestion: cms.SuggestionPass, Label: "Normal"}, nil
+	}
+	return f.res, nil
 }
 
 // TestHandleUploadMedia 上传确认重试语义（需求变更：延时 15s 等待改为立即投递+退避重试，耗尽判失败）
@@ -237,13 +261,17 @@ func TestHandleDerefMedia(t *testing.T) {
 	})
 }
 
-// fakeProcessS3 处理链专用的 S3 桩：原图下载返回一张可解码的小图，变体上传只计数
+// fakeProcessS3 处理链专用的 S3 桩：原图下载返回一张可解码的小图，变体上传只计数；
+// 封禁/审核拒绝清理路径：Exist/DeleteObject 记录删除
 type fakeProcessS3 struct {
 	oss.S3Repo
 	origin      []byte
 	downloadErr error
 	uploads     int
 	keys        []string
+	objExist    bool
+	deleteErr   error
+	deleted     []string
 }
 
 func (f *fakeProcessS3) Download(_ context.Context, _ string) (*oss.DownloadResult, error) {
@@ -262,6 +290,16 @@ func (f *fakeProcessS3) Upload(_ context.Context, key string, r io.Reader, _ int
 	return &oss.UploadResult{}, nil
 }
 
+func (f *fakeProcessS3) Exist(_ context.Context, _ string) (bool, error) { return f.objExist, nil }
+
+func (f *fakeProcessS3) DeleteObject(_ context.Context, key string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.deleted = append(f.deleted, key)
+	return nil
+}
+
 // fakeProcessRepo ProcessAsset 专用：记录状态转移与变体落库次数
 type fakeProcessRepo struct {
 	v1.MediaRepository
@@ -269,6 +307,7 @@ type fakeProcessRepo struct {
 	status        mediav1.MediaAssetStatus
 	statusChanges [][2]mediav1.MediaAssetStatus
 	files         []*models.MediaFile
+	mediaFiles    []*models.MediaFile // GetMediaFiles 返回值（清理路径列对象）
 }
 
 func (f *fakeProcessRepo) WithTX(_ *gorm.DB) v1.MediaRepository { return f }
@@ -292,11 +331,20 @@ func (f *fakeProcessRepo) CreateMediaFile(_ context.Context, file *models.MediaF
 	return nil
 }
 
+func (f *fakeProcessRepo) GetMediaFiles(_ context.Context, _ []int64, _ []mediav1.MediaFileType) ([]*models.MediaFile, error) {
+	return f.mediaFiles, nil
+}
+
 func newProcessAssetConsumer(repo v1.MediaRepository, s3 oss.S3Repo) *MediaConsumer {
+	return newProcessAssetConsumerWithAuditor(repo, s3, &fakeImageModerator{})
+}
+
+func newProcessAssetConsumerWithAuditor(repo v1.MediaRepository, s3 oss.S3Repo, auditor cms.ImageModerator) *MediaConsumer {
 	return &MediaConsumer{
 		MessageLoop: &MessageLoop[*mediav1.MediaMessage]{Consumer: Consumer{log: slog.Default(), maxRetry: 5}},
 		Repo:        repo,
 		S3:          s3,
+		Auditor:     auditor,
 	}
 }
 
@@ -309,7 +357,7 @@ func testOriginImage(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-// TestProcessAsset 一次投递内联跑完 审核占位→变体转换→ACTIVE：
+// TestProcessAsset 一次投递内联跑完 图片审核→变体转换→ACTIVE：
 // 状态链不再依赖 audit/process/publish 三次消息接力（每跳都要等 outbox poller tick）
 func TestProcessAsset(t *testing.T) {
 	const assetID = int64(7001)
@@ -327,7 +375,7 @@ func TestProcessAsset(t *testing.T) {
 			{mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_UPLOADING, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING},
 			{mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_PROCESSING},
 			{mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_PROCESSING, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_ACTIVE},
-		}, repo.statusChanges, "状态链：审核占位 → 处理 → ACTIVE")
+		}, repo.statusChanges, "状态链：审核通过 → 处理 → ACTIVE")
 		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_ACTIVE, repo.status)
 
 		require.Len(t, repo.files, 3, "216/540/1080 三档变体")
@@ -547,5 +595,121 @@ func TestProcessAsset_RetryExhausted(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ack)
 		assert.Empty(t, repo.statusChanges, "已 ACTIVE 不得被判失败")
+	})
+}
+
+// TestProcessAsset_Audit 图片内容审核（腾讯云 IMS）：拒绝→清对象+BANNED（从严含 Review）；
+// 永久不可审→FAILED（fail-closed 不重试）；服务不可用→RETRY 重投、耗尽 FAILED——未审内容绝不 ACTIVE
+func TestProcessAsset_Audit(t *testing.T) {
+	const assetID = int64(7001)
+
+	// auditBase 审核段基座：AUDITING 态 + 已落 ORIGIN 对象记录
+	auditBase := func() (*fakeProcessRepo, *fakeProcessS3) {
+		return &fakeProcessRepo{
+			status:     mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING,
+			mediaFiles: []*models.MediaFile{{ObjKey: "origin-key"}},
+		}, &fakeProcessS3{origin: testOriginImage(t), objExist: true}
+	}
+
+	t.Run("审核拒绝（Block）：清对象 + BANNED，不转换不上传变体", func(t *testing.T) {
+		repo, s3 := auditBase()
+		mod := &fakeImageModerator{res: &cms.Result{
+			Suggestion: cms.SuggestionBlock, Label: "Porn", SubLabel: "SexualBehavior", Score: 90, RequestID: "req-1",
+		}}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ack, err := c.ProcessAsset(context.Background(), assetID, "rednote", "origin.jpg", "9001", nil)
+		require.NoError(t, err, "业务裁决不是处理失败")
+		assert.True(t, ack, "拒绝是终态裁决，不重投")
+
+		assert.Equal(t, []string{"media-7001"}, mod.gotIDs)
+		assert.Equal(t, []string{"origin-key"}, s3.deleted, "违规对象必须清理下架")
+		assert.Zero(t, s3.uploads, "拒绝不得生成变体")
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_BANNED, repo.status)
+		assert.Equal(t, [][2]mediav1.MediaAssetStatus{
+			{mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_BANNED},
+		}, repo.statusChanges)
+		assert.Empty(t, repo.files, "不落变体记录")
+	})
+
+	t.Run("审核建议人工复审（Review）：从严拒绝同 Block", func(t *testing.T) {
+		repo, s3 := auditBase()
+		mod := &fakeImageModerator{res: &cms.Result{Suggestion: cms.SuggestionReview, Label: "Abuse"}}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ack, err := c.ProcessAsset(context.Background(), assetID, "rednote", "origin.jpg", "9001", nil)
+		require.NoError(t, err)
+		assert.True(t, ack)
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_BANNED, repo.status)
+		assert.Equal(t, []string{"origin-key"}, s3.deleted)
+	})
+
+	t.Run("内容永久不可审（ErrUnauditable）：FAILED 直接判死不重试", func(t *testing.T) {
+		repo, s3 := auditBase()
+		mod := &fakeImageModerator{modErr: fmt.Errorf("%w: image size too small", cms.ErrUnauditable)}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		// 未注入投递次数：即使首次投递也直接判死（永久错误不消耗重投窗口）
+		ack, err := c.ProcessAsset(context.Background(), assetID, "rednote", "origin.jpg", "9001", nil)
+		require.NoError(t, err, "业务裁决（判失败）不是处理失败")
+		assert.True(t, ack)
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_FAILED, repo.status)
+		assert.Equal(t, [][2]mediav1.MediaAssetStatus{
+			{mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_FAILED},
+		}, repo.statusChanges)
+		assert.Zero(t, s3.uploads)
+	})
+
+	t.Run("审核服务不可用且窗口未耗尽：RETRY 重投留 AUDITING", func(t *testing.T) {
+		repo, s3 := auditBase()
+		mod := &fakeImageModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
+		require.Error(t, err)
+		assert.False(t, ack, "窗口内 RETRY 等审核服务恢复")
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING, repo.status, "未耗尽不判失败")
+		assert.Empty(t, repo.statusChanges)
+		assert.Zero(t, s3.uploads, "未审内容绝不转换")
+	})
+
+	t.Run("审核服务不可用且重投窗口耗尽：FAILED（未审内容绝不 ACTIVE）", func(t *testing.T) {
+		repo, s3 := auditBase()
+		mod := &fakeImageModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
+		require.Error(t, err)
+		assert.True(t, ack, "判失败后 ACK")
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_FAILED, repo.status)
+	})
+
+	t.Run("PROCESSING 重投：已过审不重复送审，续跑转换", func(t *testing.T) {
+		repo := &fakeProcessRepo{status: mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_PROCESSING}
+		s3 := &fakeProcessS3{origin: testOriginImage(t)}
+		mod := &fakeImageModerator{}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ack, err := c.ProcessAsset(context.Background(), assetID, "rednote", "origin.jpg", "9001", nil)
+		require.NoError(t, err)
+		assert.True(t, ack)
+		assert.Empty(t, mod.gotBytes, "PROCESSING 重投不重复送审（已过审）")
+		assert.Equal(t, 3, s3.uploads, "续跑转换")
+	})
+
+	t.Run("拒绝后清理失败：RETRY 重投（重审幂等再清理）", func(t *testing.T) {
+		repo, s3 := auditBase()
+		s3.deleteErr = errors.New("s3 down")
+		mod := &fakeImageModerator{res: &cms.Result{Suggestion: cms.SuggestionBlock}}
+		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
+
+		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
+		require.Error(t, err)
+		assert.False(t, ack, "清理失败不得置终态（否则违规对象残留）")
+		assert.Equal(t, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_AUDITING, repo.status, "状态未流转")
+		assert.Empty(t, repo.statusChanges)
 	})
 }

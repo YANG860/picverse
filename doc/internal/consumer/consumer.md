@@ -46,6 +46,7 @@
 | 媒体处理链失败（S3/DB/解码） | `PROCESSING（或 AUDITING）→ FAILED` + ACK（`processFail` → `failAsset`），错误带原因进 ERROR 日志 |
 | `audit_post`：媒体在途 | `AUDITING → DRAFT` + ACK + 一条 Warn（业务裁决，不算失败） |
 | `audit_post`：媒体终态不可用 | 立即 `DRAFT` |
+| `audit_post`：文本审核服务不可用 | `AUDITING → DRAFT` + ACK（reason=`audit_unavailable`，未审内容绝不发布） |
 | 清除类（`delete_post`/`deref_media`/`delete_media`/`ban_media`）与 panic 场景 | **无兜底**（已知缺口：耗尽后残留 / 需人工介入，见路线图） |
 
 **退避用 `NakWithDelay`，不用 consumer 级 `BackOff`**：NATS 的 `BackOff` 会**覆盖 `AckWait`**，
@@ -64,7 +65,7 @@
 
 | 消息 | 处理器 | 职责 |
 | --- | --- | --- |
-| `upload_media` | `HandleUploadMedia` | 校验原图、落 `MediaFile(ORIGIN)`，随后**在同一次投递内联**跑 `ProcessAsset`（审核占位 → 变体 → `ACTIVE`） |
+| `upload_media` | `HandleUploadMedia` | 校验原图、落 `MediaFile(ORIGIN)`，随后**在同一次投递内联**跑 `ProcessAsset`（图片审核 → 变体 → `ACTIVE`） |
 | `audit_media` / `process_media` | `HandleAuditMedia` / `HandleProcessMedia` | 兼容入口（旧版四次消息接力的残留消息）：直接委托 `ProcessAsset`，状态守卫保证不重复转换 |
 | `publish_media` | `HandlePublishMedia` | 兼容入口：仅记录日志后 `ACK`（已无待办副作用） |
 | `delete_media` | `HandleDeleteMedia` | 删除 S3 对象 + 删除 `media_files` / `media_assets` 记录 |
@@ -88,11 +89,14 @@
 
 ### ProcessAsset
 一次投递内跑完后续状态机（入口按状态白名单幂等：`ACTIVE`/终态直接 `ACK` 跳过）：
-1. `UPLOADING → AUDITING`（真实审核的接入点，当前占位）→ `AUDITING → PROCESSING`。
-2. 下载原图并**只解码一次**，对 216 / 540 / 1080 三档：`EncodeThumb` 定宽缩放（Lanczos，仅缩小不放大）
+1. `UPLOADING → AUDITING`（图片审核入口段）；原图字节获取（复用调用方已下载的原图，否则下载一次）。
+2. **图片审核（腾讯云 IMS）**：仅 `AUDITING` 段执行（`PROCESSING` 重投已过审不重复送审）。
+   `Block/Review`（无复审后台从严）→ 清 S3 对象 + `AUDITING → BANNED`（先清后流转，崩溃重投重审幂等再清理）+ Warn 留痕；
+   永久不可审（`ErrUnauditable`）→ `FAILED`（fail-closed 不重试）+ Warn；服务不可用 → `processFail`（RETRY → 耗尽 `FAILED`）。
+3. `AUDITING → PROCESSING` → **只解码一次**，对 216 / 540 / 1080 三档：`EncodeThumb` 定宽缩放（Lanczos，仅缩小不放大）
    → webp 编码（质量 85）→ 上传 S3 → 算 SHA256 → 解码取尺寸 → 落 `MediaFile`。
-3. `PROCESSING → ACTIVE`（守卫转移，重投时 `RowsAffected=0` 幂等成功）。
-4. 任一步失败走 `processFail`：窗口内 `RETRY` 退避；投递次数耗尽则 `在途态 → FAILED` + ACK
+4. `PROCESSING → ACTIVE`（守卫转移，重投时 `RowsAffected=0` 幂等成功）。
+5. 任一步失败走 `processFail`：窗口内 `RETRY` 退避；投递次数耗尽则 `在途态 → FAILED` + ACK
    （错误信息带 cause，进 ERROR 日志），避免消息被静默丢弃后资产永久卡在 `PROCESSING`。
 
 ### HandleDeleteMedia
@@ -105,7 +109,7 @@
 
 | 消息 | 处理器 | 职责 |
 | --- | --- | --- |
-| `audit_post` | `handleAuditPost` | 发布前置校验帖内媒体全部 `ACTIVE`，判定用**终态白名单**（`FAILED`/`ERROR`/`BANNED`/`DELETED`/`UNSPECIFIED`、资产查无、槽位残缺）→ `ACK` 回退 `DRAFT`；**未列举的状态（含 media 侧未来新增在途态）保守按未就绪 `RETRY`**，避免枚举漂移把在途误判成终态。在途 `RETRY` 重投等就绪，**投递次数达 `max_retry` 仍不就绪则同样回退 `DRAFT`**（JetStream 超 `MaxDeliver` 会静默丢弃消息且无死信，直接 RETRY 会让帖子永久卡 `AUDITING`）。回退属**预期业务裁决**：`ACK` + `nil` 错误 + 一条 Warn 留痕（`post_id`/`rows`/`reason`），不记 Error 以免污染告警。审核仍为占位直通，通过后同事务 `AUDITING→PUBLISHED` + 发 `publish_post` |
+| `audit_post` | `handleAuditPost` | 先**文本审核**（腾讯云 TMS，`title+full_text` 一次送审）：`Block/Review` → 回退 `DRAFT` + `metadata.audit` 失败提示（reason=`content_rejected`/`review_required`）；审核服务不可用 → 窗口内 `RETRY` 重投、耗尽回退 `DRAFT`（reason=`audit_unavailable`，**绝不静默放行未审内容**）；帖子已物理删除 → 幂等 `ACK`。通过后发布前置校验帖内媒体全部 `ACTIVE`，判定用**终态白名单**（`FAILED`/`ERROR`/`BANNED`/`DELETED`/`UNSPECIFIED`、资产查无、槽位残缺）→ `ACK` 回退 `DRAFT`（reason=`media_unavailable`；**`BANNED`（图片审核拒绝）细分 reason=`media_banned`**）；**未列举的状态（含 media 侧未来新增在途态）保守按未就绪 `RETRY`**，避免枚举漂移把在途误判成终态。在途 `RETRY` 重投等就绪，**投递次数达 `max_retry` 仍不就绪则同样回退 `DRAFT`**（JetStream 超 `MaxDeliver` 会静默丢弃消息且无死信，直接 RETRY 会让帖子永久卡 `AUDITING`）。回退属**预期业务裁决**：`ACK` + `nil` 错误 + 一条 Warn 留痕（`post_id`/`reason`/`message`/`cause`；幂等跳过时不回退、降级 Info），不记 Error 以免污染告警。全部通过后同事务 `AUDITING→PUBLISHED` + 发 `publish_post` |
 | `publish_post` | `handlePublishPost` | 发布后下游处理（占位：仅记录日志，不阻塞 ACK） |
 | `delete_post` | `handleDeletePost` | 同事务物理删除软删帖子（仅 `DELETED` 行）及其媒体关联、该帖全部评论行与全部点赞/收藏明细（任意状态一并清，计数随帖子行消失，明细必须清否则污染「我点赞/收藏的帖子」列表），并按被删关联逐槽位写 outbox `deref_media` 卸载消息（资产引用计数回收，删几槽减几槽，重复投递幂等） |
 | `ban_post` | `handleBanPost` | 封禁后的下游处理 |
@@ -136,7 +140,7 @@ upsert/delete 天然幂等；索引任务阻塞至生效（`WaitForTask`），�
 
 | 消息 | 处理器 | 职责 |
 | --- | --- | --- |
-| `publish_post` | `handlePublishFanout` | 取帖（PUBLISHED 校验）→ 查粉丝数 → 防抖动判定分流：大V写发件箱缓存（`AuthorTimelineCache.Append`，失败 fallback 全量扇出）/ 普通作者 `GetFollowers` 全量分页扇出收件箱（`FanoutRepo.WriteInbox`）；分流后发帖钩子 `HotPool.Add` 0 分占位入热池（失败降级不阻塞） |
+| `publish_post` | `handlePublishFanout` | 取帖（PUBLISHED 校验）→ 查粉丝数 → 防抖动判定分流：大V先晋升回填（缓存 key 缺失时取承诺窗口内已发布帖 `BulkAppend` 原子补历史；瞬时错误 RETRY 重投，耗尽/终态降级跳过保当前帖供给线）再写发件箱缓存（`AuthorTimelineCache.Append`，失败 fallback 全量扇出）/ 普通作者 `GetFollowers` 全量分页扇出收件箱（`FanoutRepo.WriteInbox`）；分流后发帖钩子 `HotPool.Add` 0 分占位入热池（失败降级不阻塞） |
 | `audit_post` / `ban_post` / `delete_post` | — | 扇出只关心发布事件（删帖不级联收件箱，由保留期回收），直接 ACK |
 
 ## ValidateImage

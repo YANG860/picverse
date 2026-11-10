@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	media "rednote/internal/media/models"
 	models "rednote/internal/post/models"
 	v1 "rednote/internal/post/v1"
+	"rednote/packages/cms"
 	"rednote/packages/defaults"
 	"rednote/packages/mq"
 	"rednote/test/testmq"
@@ -23,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"gorm.io/datatypes"
 	"gorm.io/gen"
 	"gorm.io/gorm"
 )
@@ -56,6 +59,44 @@ type fakePostRepo struct {
 	setStatusPostID int64
 	setStatusFrom   postv1.PostStatus
 	setStatusTo     postv1.PostStatus
+
+	// handleAuditPost 文本审核所需：帖子查询（nil=默认单帖可审；空非 nil=帖子查无）
+	posts       []*models.PostDetail
+	getPostsErr error
+
+	// 回退组合所需：metadata 读写记录（updatedMeta 为合并后的完整 metadata）
+	meta          datatypes.JSONMap
+	getMetaErr    error
+	updatedMeta   datatypes.JSONMap
+	updateMetaErr error
+}
+
+func (f *fakePostRepo) GetPosts(_ context.Context, _ []int64) ([]*models.PostDetail, error) {
+	if f.getPostsErr != nil {
+		return nil, f.getPostsErr
+	}
+	if f.posts == nil {
+		return []*models.PostDetail{{Title: "标题", FullText: "正文"}}, nil
+	}
+	return f.posts, nil
+}
+
+func (f *fakePostRepo) GetMetaData(_ context.Context, _ int64) (bool, datatypes.JSONMap, error) {
+	if f.getMetaErr != nil {
+		return false, nil, f.getMetaErr
+	}
+	if f.meta == nil {
+		return true, datatypes.JSONMap{"k": "v"}, nil
+	}
+	return true, f.meta, nil
+}
+
+func (f *fakePostRepo) UpdateDraftMetaData(_ context.Context, _ int64, meta datatypes.JSONMap) (gen.ResultInfo, error) {
+	f.updatedMeta = meta
+	if f.updateMetaErr != nil {
+		return gen.ResultInfo{}, f.updateMetaErr
+	}
+	return gen.ResultInfo{RowsAffected: 1}, nil
 }
 
 func (f *fakePostRepo) Transaction(fn func(repo v1.PostRepository) error) error {
@@ -302,15 +343,41 @@ func publishPosts(t *testing.T, c *testmq.Client) []*postv1.PublishPost {
 const testPostMaxRetry = 8
 
 func newAuditPostConsumer(repo v1.PostRepository, mqClient mq.MQClient, mediaSvc mediav1connect.MediaServiceClient) *PostConsumer {
-	return newAuditPostConsumerWithLog(repo, mqClient, mediaSvc, slog.Default())
+	return newAuditPostConsumerWithAuditor(repo, mqClient, mediaSvc, &fakeModerator{})
 }
 
-func newAuditPostConsumerWithLog(repo v1.PostRepository, mqClient mq.MQClient, mediaSvc mediav1connect.MediaServiceClient, log *slog.Logger) *PostConsumer {
+func newAuditPostConsumerWithAuditor(repo v1.PostRepository, mqClient mq.MQClient, mediaSvc mediav1connect.MediaServiceClient, auditor cms.TextModerator) *PostConsumer {
+	return newAuditPostConsumerWithLog(repo, mqClient, mediaSvc, slog.Default(), auditor)
+}
+
+func newAuditPostConsumerWithLog(repo v1.PostRepository, mqClient mq.MQClient, mediaSvc mediav1connect.MediaServiceClient, log *slog.Logger, auditor cms.TextModerator) *PostConsumer {
 	return &PostConsumer{
 		MessageLoop:  &MessageLoop[*postv1.PostMessage]{Consumer: Consumer{MQ: mqClient, log: log, maxRetry: testPostMaxRetry}},
 		Repo:         repo,
 		MediaService: mediaSvc,
+		Auditor:      auditor,
 	}
+}
+
+// fakeModerator cms.TextModerator 测试桩：返回预设结果/错误并记录送审内容；
+// 默认（零值）放行，模拟审核通过
+type fakeModerator struct {
+	res     *cms.Result
+	modErr  error
+	gotText []string
+	gotIDs  []string
+}
+
+func (f *fakeModerator) ModerateText(_ context.Context, text string, opts cms.AuditOpts) (*cms.Result, error) {
+	f.gotText = append(f.gotText, text)
+	f.gotIDs = append(f.gotIDs, opts.DataID)
+	if f.modErr != nil {
+		return nil, f.modErr
+	}
+	if f.res == nil {
+		return &cms.Result{Suggestion: cms.SuggestionPass, Label: "Normal"}, nil
+	}
+	return f.res, nil
 }
 
 // captureHandler 收集日志记录（供断言“业务裁决只记 Warn 且留痕 reason，不返回 error”）
@@ -485,18 +552,19 @@ func TestHandleAuditPost(t *testing.T) {
 			assetResult(6001, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_FAILED),
 		}}
 		cap := &captureHandler{}
-		c := newAuditPostConsumerWithLog(repo, mqc, mc, slog.New(cap))
+		c := newAuditPostConsumerWithLog(repo, mqc, mc, slog.New(cap), &fakeModerator{})
 
 		ack, err := c.handleAuditPost(context.Background(), msg)
 		assert.True(t, ack, "终态永不就绪，丢弃不重投")
 		assert.NoError(t, err, "业务裁决不是处理失败（reason 只进 Warn 日志）")
 
-		// 归因留痕：一条 Warn、带 post_id 与 reason，且不得记 Error（否则会污染告警）
+		// 归因留痕：一条 Warn、带 post_id 与 reason/cause，且不得记 Error（否则会污染告警）
 		warns := cap.recordsAt(slog.LevelWarn)
 		require.Len(t, warns, 1, "回退须恰好一条 Warn 留痕")
-		assert.Equal(t, "post publish rejected, revert to draft", warns[0].Message)
+		assert.Equal(t, "post publish failed, revert to draft", warns[0].Message)
 		assert.Equal(t, "9001", attrString(warns[0], "post_id"))
-		assert.Contains(t, attrString(warns[0], "reason"), "media assets unusable")
+		assert.Equal(t, "media_unavailable", attrString(warns[0], "reason"))
+		assert.Contains(t, attrString(warns[0], "cause"), "media asset unusable")
 		assert.Empty(t, cap.recordsAt(slog.LevelError), "预期业务裁决不得记 Error")
 		assert.Equal(t, int64(9001), repo.setStatusPostID)
 		assert.Equal(t, postv1.PostStatus_POST_STATUS_AUDITING, repo.setStatusFrom)
@@ -591,6 +659,141 @@ func TestHandleAuditPost(t *testing.T) {
 		assert.Error(t, err)
 		assert.Zero(t, repo.setStatusPostID)
 		assert.Empty(t, mc.gotIDs, "不查媒体服务")
+		assert.Empty(t, mqc.Sent())
+	})
+}
+
+// TestHandleAuditPostTextModeration 帖子文本审核：拒绝（Block/Review）回退 DRAFT + metadata.audit
+// 失败提示；审核服务不可用窗口内 RETRY、耗尽回退 DRAFT（绝不静默放行未审内容）
+func TestHandleAuditPostTextModeration(t *testing.T) {
+	msg := &postv1.AuditPost{PostId: "9001", AuthorId: "8001"}
+
+	t.Run("审核通过：送审 title+full_text 一次调用，DataID 可回溯，继续媒体校验后发布", func(t *testing.T) {
+		repo := &fakePostRepo{posts: []*models.PostDetail{{Title: "我的标题", FullText: "我的正文"}}}
+		mqc := testmq.New()
+		mod := &fakeModerator{}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ack, err := c.handleAuditPost(context.Background(), msg)
+		require.NoError(t, err)
+		assert.True(t, ack)
+		assert.Equal(t, []string{"我的标题\n我的正文"}, mod.gotText, "title+full_text 合并一次送审")
+		assert.Equal(t, []string{"post-9001"}, mod.gotIDs)
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_PUBLISHED, repo.setStatusTo)
+		require.Len(t, publishPosts(t, mqc), 1)
+	})
+
+	t.Run("审核拒绝（Block）：回退 DRAFT + metadata.audit 含命中详情", func(t *testing.T) {
+		repo := &fakePostRepo{}
+		mqc := testmq.New()
+		mod := &fakeModerator{res: &cms.Result{
+			Suggestion: cms.SuggestionBlock,
+			Label:      "Porn",
+			SubLabel:   "SexualBehavior",
+			Score:      87,
+			Keywords:   []string{"命中词"},
+			RequestID:  "req-1",
+		}}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ack, err := c.handleAuditPost(context.Background(), msg)
+		require.NoError(t, err, "业务裁决不是处理失败")
+		assert.True(t, ack, "拒绝是终态裁决，不重投")
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_DRAFT, repo.setStatusTo, "回退 DRAFT 供作者修改后重新发布")
+		require.NotNil(t, repo.updatedMeta)
+		assert.Equal(t, "v", repo.updatedMeta["k"], "用户键保留")
+		audit, ok := repo.updatedMeta[models.AuditInfoKey].(map[string]any)
+		require.True(t, ok, "失败提示写入 metadata.audit")
+		assert.Equal(t, "content_rejected", audit["reason"])
+		assert.Equal(t, "Porn", audit["label"])
+		assert.Equal(t, "SexualBehavior", audit["sub_label"])
+		assert.Equal(t, int64(87), audit["score"])
+		assert.Equal(t, []any{"命中词"}, audit["keywords"])
+		assert.Equal(t, "req-1", audit["request_id"])
+		assert.NotEmpty(t, audit["message"], "带默认前端提示文案")
+		assert.NotEmpty(t, audit["at"], "带失败时间戳")
+		assert.Empty(t, mqc.Sent(), "拒绝不发布")
+	})
+
+	t.Run("审核建议人工复审（Review）：从严拒绝，reason=review_required", func(t *testing.T) {
+		repo := &fakePostRepo{}
+		mqc := testmq.New()
+		mod := &fakeModerator{res: &cms.Result{Suggestion: cms.SuggestionReview, Label: "Abuse"}}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ack, err := c.handleAuditPost(context.Background(), msg)
+		require.NoError(t, err)
+		assert.True(t, ack)
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_DRAFT, repo.setStatusTo)
+		require.NotNil(t, repo.updatedMeta)
+		audit, ok := repo.updatedMeta[models.AuditInfoKey].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "review_required", audit["reason"])
+	})
+
+	t.Run("审核服务不可用且窗口未耗尽：RETRY 重投不流转状态", func(t *testing.T) {
+		repo := &fakePostRepo{}
+		mqc := testmq.New()
+		mod := &fakeModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry - 1})
+		ack, err := c.handleAuditPost(ctx, msg)
+		assert.False(t, ack, "窗口内 RETRY 等审核服务恢复")
+		assert.Error(t, err)
+		assert.Zero(t, repo.setStatusPostID, "未耗尽不流转状态")
+		assert.Empty(t, mqc.Sent())
+	})
+
+	t.Run("审核服务不可用且重投窗口耗尽：回退 DRAFT（reason=audit_unavailable，不静默放行）", func(t *testing.T) {
+		repo := &fakePostRepo{}
+		mqc := testmq.New()
+		mod := &fakeModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry})
+		ack, err := c.handleAuditPost(ctx, msg)
+		require.NoError(t, err, "业务裁决不是处理失败")
+		assert.True(t, ack, "耗尽后不得再 NAK（否则消息被静默丢弃）")
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_DRAFT, repo.setStatusTo)
+		require.NotNil(t, repo.updatedMeta)
+		audit, ok := repo.updatedMeta[models.AuditInfoKey].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "audit_unavailable", audit["reason"])
+		assert.Empty(t, mqc.Sent(), "未审内容绝不发布")
+	})
+
+	t.Run("帖子已物理删除：幂等 ACK 不送审不流转", func(t *testing.T) {
+		repo := &fakePostRepo{posts: []*models.PostDetail{}}
+		mqc := testmq.New()
+		mod := &fakeModerator{}
+		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
+
+		ack, err := c.handleAuditPost(context.Background(), msg)
+		require.NoError(t, err)
+		assert.True(t, ack)
+		assert.Empty(t, mod.gotText, "查无不送审")
+		assert.Zero(t, repo.setStatusPostID)
+		assert.Empty(t, mqc.Sent())
+	})
+
+	t.Run("图片审核拒绝（媒体 BANNED）：回退 DRAFT + reason=media_banned", func(t *testing.T) {
+		repo := &fakePostRepo{medias: []*models.PostMedia{{Media: &media.MediaFile{AssetID: 6001}}}}
+		mqc := testmq.New()
+		mc := &fakeAuditMediaClient{batch: []*mediav1.MediaAssetResult{
+			assetResult(6001, mediav1.MediaAssetStatus_MEDIA_ASSET_STATUS_BANNED),
+		}}
+		c := newAuditPostConsumer(repo, mqc, mc)
+
+		ack, err := c.handleAuditPost(context.Background(), msg)
+		require.NoError(t, err, "业务裁决不是处理失败")
+		assert.True(t, ack)
+		assert.Equal(t, postv1.PostStatus_POST_STATUS_DRAFT, repo.setStatusTo, "回退 DRAFT 供作者换图")
+		require.NotNil(t, repo.updatedMeta)
+		audit, ok := repo.updatedMeta[models.AuditInfoKey].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "media_banned", audit["reason"], "图片违规与其他媒体失败分因提示")
+		assert.NotEmpty(t, audit["message"])
 		assert.Empty(t, mqc.Sent())
 	})
 }

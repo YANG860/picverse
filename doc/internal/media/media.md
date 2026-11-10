@@ -37,10 +37,10 @@ proto 枚举取值（注意取值非连续）：
 | `UPLOADING` | 1 | 上传中 |
 | `AUDITING` | 2 | 审核中 |
 | `ACTIVE` | 3 | 已完成（可用） |
-| `FAILED` | 4 | 上传/校验失败 |
+| `FAILED` | 4 | 上传/校验失败、内容永久不可审（fail-closed） |
 | `PROCESSING` | 5 | 处理中 |
 | `ERROR` | 6 | 处理出错 |
-| `BANNED` | 7 | 已封禁 |
+| `BANNED` | 7 | 已封禁（管理封禁或图片审核拒绝） |
 | `DELETED` | 8 | 已删除（待回收） |
 
 流转：`UPLOADING → AUDITING → PROCESSING → ACTIVE`；校验不通过 `→ FAILED`；封禁 `→ BANNED`；回收 `→ DELETED`。状态更新为**条件更新**（`SetMediaAssetStatus(id, from, to)`），保证并发下按预期流转。
@@ -88,8 +88,16 @@ proto 枚举取值（注意取值非连续）：
 UploadMedia ──▶ upload_media ──▶ 校验原图 + 落库
                                     │
                                     ▼
-         UPLOADING ─▶ AUDITING（真实审核接入点，当前占位）─▶ PROCESSING ─▶ 三档变体 ─▶ ACTIVE
+  UPLOADING ─▶ AUDITING ─▶ [图片审核（腾讯云 IMS）] ─▶ PROCESSING ─▶ 三档变体 ─▶ ACTIVE
+                                    │
+                                    ├─ Block/Review ─▶ 清 S3 对象 + BANNED（终态，从严含 Review）
+                                    ├─ 永久不可审 ─▶ FAILED（fail-closed，不重试）
+                                    └─ 服务不可用 ─▶ RETRY → 耗尽 FAILED（未审内容绝不 ACTIVE）
 ```
+
+图片审核接入腾讯云 IMS（[packages/cms](../../packages/cms/cms.md)）：AUDITING 段对原图字节一次送审
+（FileContent，超 10MB 降采样；动图按 `gif_interval`/`gif_max_frames` 截帧）；`PROCESSING` 重投已过审不重复送审。
+拒绝路径**先清对象后流转 BANNED**（崩溃重投重审、幂等再清理，无“BANNED 但对象残留”窗口），清理逻辑与 `ban_media` 共用（`cleanupAssetObjects`）。
 
 > 历史实现把链路拆成 `upload → audit → process → publish` 四次消息接力，每跳都要等事务 outbox 的
 > poller tick（秒级 × 3 跳），实测「PUT 完成 → ACTIVE」被拖到 11s+，而审核与发布两步都只有占位逻辑。
