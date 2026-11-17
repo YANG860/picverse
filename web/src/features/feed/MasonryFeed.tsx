@@ -11,6 +11,10 @@ interface Props {
   cardBasePath?: string
   /** 空态文案（posts 为空时展示；默认「暂无内容」） */
   emptyText?: string
+  /** 卡片互动（可选；mock 页不传即不可点） */
+  isLiked?: (postId: string) => boolean
+  onToggleLike?: (postId: string) => void
+  onDelete?: (postId: string) => void
 }
 
 /** 视口宽度 → 列数（断点对齐 Tailwind：sm=640px / xl=1280px，与原 columns-2/sm:3/xl:4 一致） */
@@ -61,7 +65,7 @@ function columnCountFor(width: number): number {
 }
 
 /** 稳定瀑布流：多列 flex 布局 + 贪心分列 + 触底自动加载（IntersectionObserver） */
-export default function MasonryFeed({ posts, hasMore, loading, onLoadMore, cardBasePath, emptyText = '暂无内容' }: Props) {
+export default function MasonryFeed({ posts, hasMore, loading, onLoadMore, cardBasePath, emptyText = '暂无内容', isLiked, onToggleLike, onDelete }: Props) {
   const sentinelRef = useRef<HTMLDivElement>(null)
   const loadMoreRef = useRef(onLoadMore)
   // 加载条件用 ref 持续同步；触发点：① 哨兵进入视口（滚动）② 加载完成后主动补查（哨兵仍在视口则继续填充）
@@ -113,7 +117,14 @@ export default function MasonryFeed({ posts, hasMore, loading, onLoadMore, cardB
             {columns.map((col, i) => (
               <div key={i} className="flex min-w-0 flex-1 flex-col">
                 {col.map((p) => (
-                  <FeedCard key={p.postId} post={p} basePath={cardBasePath} />
+                  <FeedCard
+                    key={p.postId}
+                    post={p}
+                    basePath={cardBasePath}
+                    liked={isLiked?.(p.postId) ?? false}
+                    onToggleLike={onToggleLike}
+                    onDelete={onDelete}
+                  />
                 ))}
               </div>
             ))}

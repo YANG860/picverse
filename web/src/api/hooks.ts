@@ -7,7 +7,7 @@ import { unwrap, type FailShape } from '@/api/errors'
 import { mapComment, mapPostCard, mapPostDetail, mapProfileView, mapUserBrief } from '@/api/mappers'
 import { uploadMedia, waitAssetsActive } from '@/api/publish'
 import { MediaFileType } from '@gen/media/v1/media_pb'
-import type { CommentView, FeedTab, PostDetail } from '@/features/models'
+import type { CommentView, FeedTab, PostCard, PostDetail } from '@/features/models'
 
 /** 游标分页页大小（契约 limit < 1000；int64 → bigint） */
 const PAGE_SIZE = 20n
@@ -252,7 +252,22 @@ export function useMyInteraction() {
 }
 
 function patchPostStat(qc: QueryClient, postId: string, patch: Partial<{ likeCount: number; favouriteCount: number; commentCount: number }>) {
+  // 详情缓存
   qc.setQueryData<PostDetail | null>(qk.post(postId), (old) => (old ? { ...old, stat: { ...old.stat, ...patch } } : old))
+  // 列表缓存（信息流/搜索/主页/收藏）——卡片计数显示依赖这里，漏补则列表页点赞计数不动
+  qc.setQueriesData<InfiniteData<{ posts: PostCard[]; next: string }>>(
+    { predicate: (q) => ['feed', 'search', 'user-posts', 'favourite-posts'].includes(String(q.queryKey[0])) },
+    (old) =>
+      old
+        ? {
+            ...old,
+            pages: old.pages.map((page) => ({
+              ...page,
+              posts: page.posts.map((p) => (p.postId === postId ? { ...p, stat: { ...p.stat, ...patch } } : p)),
+            })),
+          }
+        : old,
+  )
 }
 
 function patchInteractionSet(qc: QueryClient, key: 'liked' | 'favourited' | 'following', id: string, on: boolean) {
@@ -308,6 +323,8 @@ export function useToggleFollow() {
     },
     onSuccess: ({ targetUid, follow }) => {
       patchInteractionSet(qc, 'following', targetUid, follow)
+      // 关注关系变化后关注流内容即过期（取关后不应再看到对方帖子），失效强制重取
+      void qc.invalidateQueries({ queryKey: qk.feed('following') })
     },
   })
 }
@@ -363,6 +380,24 @@ export function useReplyComment(postId: string, rootId: string) {
         )
       }
       patchPostStat(qc, postId, { commentCount })
+    },
+  })
+}
+
+/**
+ * 删除帖子（软删）。成功后失效含帖子列表的缓存（信息流/搜索/主页/收藏）重取。
+ */
+export function useDeletePost() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async (postId: string) => {
+      unwrap(await bff.deletePost({ postId }))
+      return { postId }
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({
+        predicate: (q) => ['feed', 'search', 'user-posts', 'favourite-posts'].includes(String(q.queryKey[0])),
+      })
     },
   })
 }

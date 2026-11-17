@@ -11,6 +11,8 @@ import {
   useToggleFollow,
   useUserProfile,
   useUserPosts,
+  useToggleLike,
+  useDeletePost,
 } from '@/api/hooks'
 import { mapUserBrief } from '@/api/mappers'
 import AppHeader from '@/components/layout/AppHeader'
@@ -114,6 +116,14 @@ export default function UserProfilePage() {
   const { data: favourites } = useFavouritePosts()
   const { data: interaction } = useMyInteraction()
   const toggleFollow = useToggleFollow()
+  const toggleLike = useToggleLike()
+  const deletePost = useDeletePost()
+  // 仅自己主页可删帖（确认后软删，列表缓存自动失效重取）
+  const onDelete = isSelf
+    ? (pid: string) => {
+        if (confirm('确认删除这篇帖子？')) deletePost.mutate(pid)
+      }
+    : undefined
 
   const [tab, setTab] = useState<ProfileTab>('notes')
   const [followList, setFollowList] = useState<FollowListKind>(null)
@@ -205,7 +215,15 @@ export default function UserProfilePage() {
               <p className="text-xs">快去发现喜欢的笔记吧～</p>
             </div>
           ) : tab === 'favourites' ? (
-            <MasonryFeed posts={favourites ?? []} hasMore={false} loading={false} onLoadMore={() => undefined} cardBasePath="/post/" />
+            <MasonryFeed
+              posts={favourites ?? []}
+              hasMore={false}
+              loading={false}
+              onLoadMore={() => undefined}
+              cardBasePath="/post/"
+              isLiked={(pid) => interaction?.liked.has(pid) ?? false}
+              onToggleLike={(pid) => toggleLike.mutate(pid)}
+            />
           ) : (
             <MasonryFeed
               posts={posts}
@@ -213,6 +231,9 @@ export default function UserProfilePage() {
               loading={Boolean(postsQuery.isFetchingNextPage)}
               onLoadMore={() => void postsQuery.fetchNextPage()}
               cardBasePath="/post/"
+              isLiked={(pid) => interaction?.liked.has(pid) ?? false}
+              onToggleLike={(pid) => toggleLike.mutate(pid)}
+              onDelete={onDelete}
             />
           )}
         </div>

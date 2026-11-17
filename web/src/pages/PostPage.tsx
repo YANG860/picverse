@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { Bookmark, Heart, MessageCircle, Send } from 'lucide-react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Bookmark, Heart, MessageCircle, Send, Trash2 } from 'lucide-react'
 import { describeError } from '@/api/errors'
 import {
   useAddComment,
@@ -15,6 +15,7 @@ import {
   useToggleFollow,
   useToggleLike,
 } from '@/api/hooks'
+import { useDeletePost } from '@/api/hooks'
 import AppHeader from '@/components/layout/AppHeader'
 import { buttonVariants } from '@/components/ui/button'
 import CommentItem from '@/features/post/CommentItem'
@@ -65,6 +66,13 @@ export default function PostPage() {
   const addComment = useAddComment(id)
   const [draft, setDraft] = useState('')
   const myUid = me?.brief?.uid ?? ''
+  const navigate = useNavigate()
+  const deletePost = useDeletePost()
+  // 删帖（软删）：确认后删除并回我的主页
+  function handleDeletePost() {
+    if (!confirm('确认删除这篇帖子？')) return
+    deletePost.mutate(id, { onSuccess: () => navigate('/user/me', { replace: true }) })
+  }
   // 删除权限：评论作者或帖子作者（契约 DeleteComment）
   const canDelete = (uid: string) => Boolean(myUid) && (uid === myUid || post?.author.uid === myUid)
 
@@ -124,9 +132,21 @@ export default function PostPage() {
             </button>
           </header>
 
-          {/* 正文 */}
+          {/* 正文（作者可见删帖入口） */}
           <section className="mt-4">
-            <h1 className="text-lg leading-7 font-semibold">{post.title}</h1>
+            <div className="flex items-start justify-between gap-2">
+              <h1 className="text-lg leading-7 font-semibold">{post.title}</h1>
+              {post.author.uid === myUid ? (
+                <button
+                  type="button"
+                  aria-label="删除帖子"
+                  onClick={handleDeletePost}
+                  className="mt-1 shrink-0 rounded-full p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 className="size-4" />
+                </button>
+              ) : null}
+            </div>
             <p className="mt-2 text-sm leading-6 whitespace-pre-wrap">{post.fullText}</p>
           </section>
 
