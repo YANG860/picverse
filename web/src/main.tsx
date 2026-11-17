@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import '@fontsource-variable/outfit'
 import './index.css'
+import { Toaster } from '@/components/ui/sonner'
 import App from './App.tsx'
 
 // 全局查询默认值：staleTime 内视为新鲜、切回标签页/窗口聚焦不自动 refetch——
@@ -22,6 +23,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <App />
+      <Toaster />
     </QueryClientProvider>
   </StrictMode>,
 )
