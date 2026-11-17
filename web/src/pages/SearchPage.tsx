@@ -54,7 +54,7 @@ export default function SearchPage() {
   return (
     <div className="min-h-svh bg-muted/30">
       <AppHeader />
-      <main className="mx-auto w-full max-w-7xl px-4 py-6">
+      <main className="mx-auto w-full max-w-7xl px-4 pb-6">
         <SearchBar key={keyword} initialKeyword={keyword} sort={sort} onSubmit={(q, s) => setParams({ q, sort: String(s) })} />
 
         {keyword && (

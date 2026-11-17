@@ -16,7 +16,7 @@ export default function FeedTabs({ active, onChange }: { active: FeedTab; onChan
           type="button"
           onClick={() => onChange(t.key)}
           className={
-            'relative -mb-px border-b-2 px-1 py-3 text-sm transition-colors ' +
+            'relative -mb-px border-b-2 px-1 py-2 text-sm transition-colors ' +
             (active === t.key ? 'border-primary font-medium text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')
           }
         >

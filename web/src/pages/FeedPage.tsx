@@ -24,7 +24,7 @@ export default function FeedPage() {
   return (
     <div className="min-h-svh bg-muted/30">
       <AppHeader />
-      <main className="mx-auto w-full max-w-7xl px-4 py-6">
+      <main className="mx-auto w-full max-w-7xl px-4 pb-6">
         <FeedTabs active={tab} onChange={setTab} />
         {isError ? (
           <div className="flex flex-col items-center gap-2 py-24 text-muted-foreground">
