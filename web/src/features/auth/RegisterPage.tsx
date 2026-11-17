@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { toast } from 'sonner'
 import { Link, useNavigate } from 'react-router-dom'
 import { create } from '@bufbuild/protobuf'
 import { Platform } from '@gen/auth/v1/auth_pb.js'
@@ -19,23 +20,21 @@ export default function RegisterPage() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [name, setName] = useState('')
-  const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
-    setError('')
     // 校验规则镜像 packages/utils/validate.go，先拦一层减少无效请求
     if (!isValidEmail(email)) {
-      setError('邮箱格式不正确')
+      toast.error('邮箱格式不正确')
       return
     }
     if (!isValidPassword(password)) {
-      setError('密码需 8~32 位，且含字母和数字')
+      toast.error('密码需 8~32 位，且含字母和数字')
       return
     }
     if (!isValidName(name)) {
-      setError('昵称需为 1~64 字符')
+      toast.error('昵称需为 1~64 字符')
       return
     }
     setSubmitting(true)
@@ -46,7 +45,7 @@ export default function RegisterPage() {
       setTokens(ok.accessToken?.value ?? '', ok.refreshToken?.value ?? '')
       navigate('/', { replace: true })
     } catch (err) {
-      setError(describeError(err))
+      toast.error(describeError(err))
     } finally {
       setSubmitting(false)
     }
@@ -81,7 +80,6 @@ export default function RegisterPage() {
               />
               <p className="text-xs text-muted-foreground">8~32 位，需同时含字母和数字</p>
             </div>
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
             <Button type="submit" disabled={submitting} className="w-full">
               {submitting ? '注册中…' : '注册'}
             </Button>

@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { toast } from 'sonner'
 import { Camera } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -23,7 +24,6 @@ export default function EditProfileDialog({ initial, onClose, onSaved }: Props) 
   const [bio, setBio] = useState(initial.bio)
   const [avatarFile, setAvatarFile] = useState<File | null>(null)
   const [avatarPreview, setAvatarPreview] = useState(initial.avatarUrl)
-  const [error, setError] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
 
   const updateProfile = useUpdateProfile()
@@ -33,22 +33,20 @@ export default function EditProfileDialog({ initial, onClose, onSaved }: Props) 
   const pickAvatar = (file: File | undefined) => {
     if (!file) return
     if (!file.type.startsWith('image/')) {
-      setError('头像仅支持图片')
+      toast.error('头像仅支持图片')
       return
     }
     setAvatarFile(file)
     setAvatarPreview(URL.createObjectURL(file))
-    setError('')
   }
 
   const save = async () => {
     const trimmedName = name.trim()
     const trimmedBio = bio.trim()
     if (!isValidName(trimmedName)) {
-      setError('昵称需为 1-64 个字符')
+      toast.error('昵称需为 1-64 个字符')
       return
     }
-    setError('')
     try {
       // 顺序执行：头像链路（直传+等待处理）先行，资料快速保存在后；任一步失败留在弹层内提示
       if (avatarFile) {
@@ -62,9 +60,10 @@ export default function EditProfileDialog({ initial, onClose, onSaved }: Props) 
       if (patch.name !== undefined || patch.bio !== undefined) {
         await updateProfile.mutateAsync(patch)
       }
+      toast.success('资料已保存')
       onSaved()
     } catch (e) {
-      setError(describeError(e))
+      toast.error(describeError(e))
     }
   }
 
@@ -105,8 +104,6 @@ export default function EditProfileDialog({ initial, onClose, onSaved }: Props) 
           </div>
           <Textarea id="edit-bio" value={bio} onChange={(e) => setBio(e.target.value.slice(0, BIO_MAX))} rows={3} placeholder="介绍一下自己吧" disabled={saving} />
         </div>
-
-        {error ? <p className="mt-3 text-sm text-destructive">{error}</p> : null}
 
         <div className="mt-5 flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose} disabled={saving}>

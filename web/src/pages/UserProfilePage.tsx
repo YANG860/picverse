@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { X } from 'lucide-react'
 import { describeError } from '@/api/errors'
 import {
@@ -104,9 +104,7 @@ function UserRow({ user, onClose }: { user: UserBrief; onClose: () => void }) {
 /** 真实用户主页：/user/me（自己）或 /user/:uid（他人） */
 export default function UserProfilePage() {
   const { uid: rawUid = '' } = useParams()
-  const location = useLocation()
   // 发布器跳转携带的结果提示（发布成功/存草稿）
-  const notice = (location.state as { notice?: string } | null)?.notice
   const { data: me } = useMyProfile()
   const uid = rawUid === 'me' ? (me?.brief?.uid ?? '') : rawUid
   const isSelf = Boolean(uid) && uid === me?.brief?.uid
@@ -120,8 +118,6 @@ export default function UserProfilePage() {
   const [tab, setTab] = useState<ProfileTab>('notes')
   const [followList, setFollowList] = useState<FollowListKind>(null)
   const [editing, setEditing] = useState(false)
-  // 编辑资料保存成功的本地提示（notice 为发布器跳转携带，语义不同）
-  const [savedNotice, setSavedNotice] = useState('')
 
   // 自己视角资料取自 GetMyProfile（GetUserProfile 语义为他人视角聚合）
   const profile: ProfileView | undefined = useMemo(() => {
@@ -163,9 +159,6 @@ export default function UserProfilePage() {
     <div className="min-h-svh bg-muted/30">
       <AppHeader />
       <main className="mx-auto w-full max-w-5xl px-2 pb-10 sm:px-4">
-        {notice || savedNotice ? (
-          <p className="mt-4 rounded-lg bg-primary/10 px-4 py-2.5 text-sm text-primary">{notice || savedNotice}</p>
-        ) : null}
         <ProfileHeader
           profile={profile}
           isSelf={isSelf}
@@ -177,7 +170,6 @@ export default function UserProfilePage() {
           onEditProfile={
             isSelf
               ? () => {
-                  setSavedNotice('')
                   setEditing(true)
                 }
               : undefined
@@ -231,10 +223,7 @@ export default function UserProfilePage() {
         <EditProfileDialog
           initial={{ name: profile.brief.name, bio: profile.bio, avatarUrl: profile.brief.avatarUrl }}
           onClose={() => setEditing(false)}
-          onSaved={() => {
-            setEditing(false)
-            setSavedNotice('资料已更新')
-          }}
+          onSaved={() => setEditing(false)}
         />
       ) : null}
     </div>

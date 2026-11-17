@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { toast } from 'sonner'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { create } from '@bufbuild/protobuf'
 import { Platform } from '@gen/auth/v1/auth_pb.js'
@@ -19,7 +20,6 @@ export default function LoginPage() {
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
   // 注册成功跳转携带的提示
@@ -29,13 +29,12 @@ export default function LoginPage() {
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
-    setError('')
     if (!isValidEmail(email)) {
-      setError('邮箱格式不正确')
+      toast.error('邮箱格式不正确')
       return
     }
     if (!password) {
-      setError('请输入密码')
+      toast.error('请输入密码')
       return
     }
     setSubmitting(true)
@@ -47,9 +46,9 @@ export default function LoginPage() {
     } catch (err) {
       // 账密错误给具体提示，其余走统一文案
       if (err instanceof BizError) {
-        setError(err.message)
+        toast.error(err.message)
       } else {
-        setError(describeError(err))
+        toast.error(describeError(err))
       }
     } finally {
       setSubmitting(false)
@@ -80,7 +79,6 @@ export default function LoginPage() {
                 required
               />
             </div>
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
             <Button type="submit" disabled={submitting} className="w-full">
               {submitting ? '登录中…' : '登录'}
             </Button>

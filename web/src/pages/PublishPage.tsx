@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { toast } from 'sonner'
 import { useNavigate } from 'react-router-dom'
 import { X } from 'lucide-react'
 import AppHeader from '@/components/layout/AppHeader'
@@ -23,22 +24,20 @@ export default function PublishPage() {
   const [fullText, setFullText] = useState('')
   const [topics, setTopics] = useState<string[]>([])
   const [topicDraft, setTopicDraft] = useState('')
-  const [notice, setNotice] = useState('')
 
   function addTopic() {
     const t = topicDraft.trim().replace(/^#/, '')
     if (!t) return
     if (topics.length >= MAX_TOPICS) {
-      setNotice(`最多 ${MAX_TOPICS} 个话题`)
+      toast.error(`最多 ${MAX_TOPICS} 个话题`)
       return
     }
     if (topics.includes(t)) {
-      setNotice('话题已存在')
+      toast.error('话题已存在')
       return
     }
     setTopics([...topics, t])
     setTopicDraft('')
-    setNotice('')
   }
 
   function onSubmit(publish: boolean, e?: FormEvent) {
@@ -46,22 +45,22 @@ export default function PublishPage() {
     // 真实上传只接受本地文件（合成示例图无 file，过滤）
     const files = medias.map((m) => m.file).filter((f): f is File => Boolean(f))
     if (files.length === 0) {
-      setNotice('请至少添加一张图片')
+      toast.error('请至少添加一张图片')
       return
     }
     if (!title.trim()) {
-      setNotice('请填写标题')
+      toast.error('请填写标题')
       return
     }
-    setNotice('')
     submit.mutate(
       { files, title: title.trim(), fullText: fullText.trim(), topics, publish },
       {
         onSuccess: ({ published }) => {
-          navigate('/user/me', { replace: true, state: { notice: published ? '已发布，审核通过后将对外展示' : '草稿已保存' } })
+          toast.success(published ? '已发布，审核通过后将对外展示' : '草稿已保存')
+          navigate('/user/me', { replace: true })
         },
         onError: (err) => {
-          setNotice(err instanceof Error ? err.message : '发布失败，请重试')
+          toast.error(err instanceof Error ? err.message : '发布失败，请重试')
         },
       },
     )
@@ -143,8 +142,6 @@ export default function PublishPage() {
               </Button>
             </div>
           </div>
-
-          {notice ? <p className="text-sm text-destructive">{notice}</p> : null}
 
           <div className="flex items-center gap-3 pb-8">
             <Button type="button" variant="outline" disabled={submit.isPending} onClick={() => onSubmit(false)}>

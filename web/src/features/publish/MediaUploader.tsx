@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
+import { toast } from 'sonner'
 import { ImagePlus, Star, X } from 'lucide-react'
 import { gradientImage } from '@/mocks/data'
 
@@ -21,7 +22,6 @@ export default function MediaUploader({ medias, onChange, allowSample = true }: 
   const fileInputRef = useRef<HTMLInputElement>(null)
   // 本地文件的 objectURL 需要在卸载时释放，避免内存泄漏
   const objectUrlsRef = useRef<Set<string>>(new Set())
-  const [notice, setNotice] = useState('')
 
   useEffect(() => {
     const urls = objectUrlsRef.current
@@ -41,10 +41,9 @@ export default function MediaUploader({ medias, onChange, allowSample = true }: 
       })
     if (items.length === 0) {
       // 空 catch 禁止：给用户可操作的反馈
-      setNotice('仅支持图片文件')
+      toast.error('仅支持图片文件')
       return
     }
-    setNotice('')
     // mock：最多 9 张（对齐小红书九宫格上限）
     onChange([...medias, ...items].slice(0, 9))
   }
@@ -52,7 +51,6 @@ export default function MediaUploader({ medias, onChange, allowSample = true }: 
   function addSample() {
     if (medias.length >= 9) return
     const seed = Date.now() % 100000
-    setNotice('')
     onChange([...medias, { id: `sample-${seed}`, url: gradientImage(seed, 400, 500) }])
   }
 
@@ -118,7 +116,6 @@ export default function MediaUploader({ medias, onChange, allowSample = true }: 
           </button>
         ) : null}
         <span>{medias.length} / 9 · 首图为封面</span>
-        {notice ? <span className="text-destructive">{notice}</span> : null}
       </div>
     </div>
   )
