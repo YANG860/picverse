@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import type { MediaView } from '@/features/models'
+import Lightbox from '@/features/ui/Lightbox'
 
-/** 详情页图集：主图 + 左右切换 + 缩略图（视觉稿） */
+/** 详情页图集：主图 + 左右切换 + 缩略图 + 点击大图预览 */
 export default function MediaGallery({ medias }: { medias: MediaView[] }) {
   const [index, setIndex] = useState(0)
+  const [lightboxOpen, setLightboxOpen] = useState(false)
   const current = medias[index]
 
   const go = (delta: number) => setIndex((i) => (i + delta + medias.length) % medias.length)
@@ -20,6 +22,13 @@ export default function MediaGallery({ medias }: { medias: MediaView[] }) {
           onError={(e) => {
             e.currentTarget.style.visibility = 'hidden'
           }}
+        />
+        {/* 点击主图打开大图预览（透明热区；仅光标提示，不加悬浮图标遮挡原图） */}
+        <button
+          type="button"
+          aria-label="查看大图"
+          onClick={() => setLightboxOpen(true)}
+          className="absolute inset-0 cursor-zoom-in"
         />
         {medias.length > 1 ? (
           <>
@@ -68,6 +77,9 @@ export default function MediaGallery({ medias }: { medias: MediaView[] }) {
             </button>
           ))}
         </div>
+      ) : null}
+      {lightboxOpen ? (
+        <Lightbox images={medias} index={index} onClose={() => setLightboxOpen(false)} onIndexChange={setIndex} />
       ) : null}
     </div>
   )
