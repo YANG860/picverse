@@ -83,11 +83,14 @@
 
 | 函数 | 构造目标 | 占位 base URL |
 | --- | --- | --- |
-| `NewAuthClient(provider, timeout, maxInflight)` | `authv1connect.AuthServiceClient` | `http://auth` |
-| `NewUserClient(provider, timeout, maxInflight)` | `userv1connect.UserServiceClient` | `http://user` |
-| `NewMediaClient(provider, timeout, maxInflight)` | `mediav1connect.MediaServiceClient` | `http://media` |
-| `NewPostClient(provider, timeout, maxInflight)` | `postv1connect.PostServiceClient` | `http://post` |
-| `NewDiscoverClient(provider, timeout, maxInflight)` | `discoverv1connect.DiscoverServiceClient` | `http://discover` |
+| `NewAuthClient(provider, cfg)` | `authv1connect.AuthServiceClient` | `http://auth` |
+| `NewUserClient(provider, cfg)` | `userv1connect.UserServiceClient` | `http://user` |
+| `NewMediaClient(provider, cfg)` | `mediav1connect.MediaServiceClient` | `http://media` |
+| `NewPostClient(provider, cfg)` | `postv1connect.PostServiceClient` | `http://post` |
+| `NewDiscoverClient(provider, cfg)` | `discoverv1connect.DiscoverServiceClient` | `http://discover` |
+
+构造函数直传 `*config.Config`（与其他 `packages/*` 构造函数风格一致），`timeout`/`maxInflight` 由包内取自
+`cfg.RPC.Timeout` / `cfg.RPC.MaxInflight`（0 由 `clientOptions` 用默认值兜底）。
 
 `clientOptions(timeout, maxInflight)` 下游调用统一拦截器：
 - **bulkhead**（[舱壁限流](#舱壁限流调用端)）：per-service 在途并发上限（`<=0` 用默认 256，满舱快速失败）；
@@ -130,8 +133,8 @@ BFF 侧维持 `fail+InternalError` 兜底（面客不区分超时与内部错误
 `cmd/gen/wire.go` 的 `Clients` set：
 
 - `NewStaticProvider` → `wire.Bind` 到 `rpc.EndpointProvider`；
-- `rpcTimeout(cfg)` 提取 `cfg.RPC.Timeout`、`rpcMaxInflight(cfg)` 提取 `cfg.RPC.MaxInflight`（0 由 client 层用默认值兜底）；
-- `NewAuthClient` / `NewUserClient` / `NewMediaClient` / `NewPostClient` / `NewDiscoverClient` 构造五个下游客户端，注入 `v1.NewDownstreamRepo` 等下游调用方。
+- `NewAuthClient` / `NewUserClient` / `NewMediaClient` / `NewPostClient` / `NewDiscoverClient` 构造五个下游客户端（
+  直传 `*config.Config`，包内解析 `cfg.RPC`，wire 层无需提取器），注入 `v1.NewDownstreamRepo` 等下游调用方。
 
 ## MapServerError — 服务端错误出口映射
 

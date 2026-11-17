@@ -34,7 +34,6 @@ import (
 	"rednote/packages/oss"
 	"rednote/packages/ratelimit"
 	"rednote/packages/rpc"
-	"time"
 )
 
 // Injectors from wire.go:
@@ -59,9 +58,7 @@ func InitializePostConsumer(cfg *config.Config) (*consumer.PostConsumer, func())
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
 	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
-	duration := rpcTimeout(cfg)
-	int64_2 := rpcMaxInflight(cfg)
-	mediaServiceClient := rpc.NewMediaClient(staticProvider, duration, int64_2)
+	mediaServiceClient := rpc.NewMediaClient(staticProvider, cfg)
 	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
 	postRepoImpl := v1_3.NewPostRepo(gormDB)
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
@@ -114,9 +111,7 @@ func InitializeDiscoverIndexConsumer(cfg *config.Config) (*consumer.DiscoverInde
 	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
 	meiliClient, cleanup3 := meili.NewClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
-	duration := rpcTimeout(cfg)
-	int64_2 := rpcMaxInflight(cfg)
-	postServiceClient := rpc.NewPostClient(staticProvider, duration, int64_2)
+	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
 	gormDB, cleanup4 := db.NewPG(cfg, loggerFactoryImpl)
 	processedMessageRepoImpl := v1_2.NewProcessedMessageRepo(gormDB)
 	discoverIndexConsumer := consumer.NewDiscoverIndexConsumer(jetStreamClient, loggerFactoryImpl, cfg, meiliClient, postServiceClient, processedMessageRepoImpl)
@@ -132,10 +127,8 @@ func InitializeFanoutConsumer(cfg *config.Config) (*consumer.FanoutConsumer, fun
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
 	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
-	duration := rpcTimeout(cfg)
-	int64_2 := rpcMaxInflight(cfg)
-	postServiceClient := rpc.NewPostClient(staticProvider, duration, int64_2)
-	userServiceClient := rpc.NewUserClient(staticProvider, duration, int64_2)
+	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
+	userServiceClient := rpc.NewUserClient(staticProvider, cfg)
 	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
 	fanoutRepo := v1_4.NewFanoutRepo(gormDB)
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
@@ -245,13 +238,11 @@ func InitializePostServiceHandler(cfg *config.Config) (postv1connect.PostService
 func InitializeBFFServiceHandler(cfg *config.Config) (bffv1connect.BFFServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
 	staticProvider := rpc.NewStaticProvider(cfg)
-	duration := rpcTimeout(cfg)
-	int64_2 := rpcMaxInflight(cfg)
-	authServiceClient := rpc.NewAuthClient(staticProvider, duration, int64_2)
-	userServiceClient := rpc.NewUserClient(staticProvider, duration, int64_2)
-	mediaServiceClient := rpc.NewMediaClient(staticProvider, duration, int64_2)
-	postServiceClient := rpc.NewPostClient(staticProvider, duration, int64_2)
-	discoverServiceClient := rpc.NewDiscoverClient(staticProvider, duration, int64_2)
+	authServiceClient := rpc.NewAuthClient(staticProvider, cfg)
+	userServiceClient := rpc.NewUserClient(staticProvider, cfg)
+	mediaServiceClient := rpc.NewMediaClient(staticProvider, cfg)
+	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
+	discoverServiceClient := rpc.NewDiscoverClient(staticProvider, cfg)
 	downstreamRepo := v1_6.NewDownstreamRepo(authServiceClient, userServiceClient, mediaServiceClient, postServiceClient, discoverServiceClient)
 	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
@@ -302,20 +293,8 @@ var Middlewares = wire.NewSet(cache.NewCache, cache.NewUserEntityCache, wire.Bin
 
 var Utils = wire.NewSet(jwt.NewManager, wire.Bind(new(jwt.Manager), new(*jwt.ManagerImpl)), jwt.NewServerInterceptor)
 
-// rpcTimeout 提取下游 RPC 单次调用超时配置（0 由 client 层用默认值兜底）
-func rpcTimeout(cfg *config.Config) time.Duration {
-	return cfg.RPC.Timeout
-}
-
-// rpcMaxInflight 提取下游在途请求并发上限配置（0 由 client 层用默认值兜底）
-func rpcMaxInflight(cfg *config.Config) int64 {
-	return cfg.RPC.MaxInflight
-}
-
 // Clients 下游服务客户端：服务发现（静态实现）+ 统一拦截器的 connect 客户端
-var Clients = wire.NewSet(rpc.NewStaticProvider, wire.Bind(new(rpc.EndpointProvider), new(*rpc.StaticProvider)), rpcTimeout,
-	rpcMaxInflight, rpc.NewAuthClient, rpc.NewUserClient, rpc.NewMediaClient, rpc.NewPostClient, rpc.NewDiscoverClient, v1_6.NewDownstreamRepo,
-)
+var Clients = wire.NewSet(rpc.NewStaticProvider, wire.Bind(new(rpc.EndpointProvider), new(*rpc.StaticProvider)), rpc.NewAuthClient, rpc.NewUserClient, rpc.NewMediaClient, rpc.NewPostClient, rpc.NewDiscoverClient, v1_6.NewDownstreamRepo)
 
 // BFF bff 服务装配
 var BFF = wire.NewSet(v1_6.NewBFFUsecase, wire.Bind(new(v1_6.BFFUsecase), new(*v1_6.BFFUsecaseImpl)), ratelimit.FromConfig, v1_6.NewBFFServiceHandler, wire.Bind(new(bffv1connect.BFFServiceHandler), new(*v1_6.BFFServiceHandler)))

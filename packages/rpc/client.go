@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"rednote/config"
 	authv1connect "rednote/gen/go/auth/v1/authv1connect"
 	discoverv1connect "rednote/gen/go/discover/v1/discoverv1connect"
 	mediav1connect "rednote/gen/go/media/v1/mediav1connect"
@@ -49,37 +50,37 @@ func clientOptions(timeout time.Duration, maxInflight int64) connect.ClientOptio
 	)
 }
 
-// NewAuthClient 构造 auth 服务客户端
-func NewAuthClient(provider EndpointProvider, timeout time.Duration, maxInflight int64) authv1connect.AuthServiceClient {
+// NewAuthClient 构造 auth 服务客户端（timeout/maxInflight 取自 cfg.RPC，0 由 clientOptions 用默认值兜底）
+func NewAuthClient(provider EndpointProvider, cfg *config.Config) authv1connect.AuthServiceClient {
 	return authv1connect.NewAuthServiceClient(
-		newHTTPClient(provider, ServiceAuth), "http://auth", clientOptions(timeout, maxInflight),
+		newHTTPClient(provider, ServiceAuth), "http://auth", clientOptions(cfg.RPC.Timeout, cfg.RPC.MaxInflight),
 	)
 }
 
-// NewUserClient 构造 user 服务客户端
-func NewUserClient(provider EndpointProvider, timeout time.Duration, maxInflight int64) userv1connect.UserServiceClient {
+// NewUserClient 构造 user 服务客户端（timeout/maxInflight 取自 cfg.RPC，0 由 clientOptions 用默认值兜底）
+func NewUserClient(provider EndpointProvider, cfg *config.Config) userv1connect.UserServiceClient {
 	return userv1connect.NewUserServiceClient(
-		newHTTPClient(provider, ServiceUser), "http://user", clientOptions(timeout, maxInflight),
+		newHTTPClient(provider, ServiceUser), "http://user", clientOptions(cfg.RPC.Timeout, cfg.RPC.MaxInflight),
 	)
 }
 
-// NewMediaClient 构造 media 服务客户端
-func NewMediaClient(provider EndpointProvider, timeout time.Duration, maxInflight int64) mediav1connect.MediaServiceClient {
+// NewMediaClient 构造 media 服务客户端（timeout/maxInflight 取自 cfg.RPC，0 由 clientOptions 用默认值兜底）
+func NewMediaClient(provider EndpointProvider, cfg *config.Config) mediav1connect.MediaServiceClient {
 	return mediav1connect.NewMediaServiceClient(
-		newHTTPClient(provider, ServiceMedia), "http://media", clientOptions(timeout, maxInflight),
+		newHTTPClient(provider, ServiceMedia), "http://media", clientOptions(cfg.RPC.Timeout, cfg.RPC.MaxInflight),
 	)
 }
 
-// NewPostClient 构造 post 服务客户端
-func NewPostClient(provider EndpointProvider, timeout time.Duration, maxInflight int64) postv1connect.PostServiceClient {
+// NewPostClient 构造 post 服务客户端（timeout/maxInflight 取自 cfg.RPC，0 由 clientOptions 用默认值兜底）
+func NewPostClient(provider EndpointProvider, cfg *config.Config) postv1connect.PostServiceClient {
 	return postv1connect.NewPostServiceClient(
-		newHTTPClient(provider, ServicePost), "http://post", clientOptions(timeout, maxInflight),
+		newHTTPClient(provider, ServicePost), "http://post", clientOptions(cfg.RPC.Timeout, cfg.RPC.MaxInflight),
 	)
 }
 
-// NewDiscoverClient 构造 discover（搜推）服务客户端
-func NewDiscoverClient(provider EndpointProvider, timeout time.Duration, maxInflight int64) discoverv1connect.DiscoverServiceClient {
+// NewDiscoverClient 构造 discover（搜推）服务客户端（timeout/maxInflight 取自 cfg.RPC，0 由 clientOptions 用默认值兜底）
+func NewDiscoverClient(provider EndpointProvider, cfg *config.Config) discoverv1connect.DiscoverServiceClient {
 	return discoverv1connect.NewDiscoverServiceClient(
-		newHTTPClient(provider, ServiceDiscover), "http://discover", clientOptions(timeout, maxInflight),
+		newHTTPClient(provider, ServiceDiscover), "http://discover", clientOptions(cfg.RPC.Timeout, cfg.RPC.MaxInflight),
 	)
 }
