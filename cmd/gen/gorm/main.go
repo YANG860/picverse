@@ -24,12 +24,12 @@ func outPath() string {
 
 func main() {
 	/* // 从环境变量获取数据库连接信息
-	dsn := os.Getenv("PG_DSN")
+	dsn := os.Getenv("MYSQL_DSN")
 	if dsn == "" {
-		dsn = "postgres://postgres:postgres@localhost:5432/rednote?sslmode=disable"
+		dsn = "root:root@tcp(localhost:3306)/rednote?charset=utf8mb4&parseTime=true&loc=Local"
 	}
 
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
 	if err != nil {
 		panic("failed to connect database: " + err.Error())
 	} */

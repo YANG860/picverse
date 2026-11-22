@@ -100,7 +100,7 @@ func (c *PostConsumer) handleAuditPost(ctx context.Context, msg *postv1.AuditPos
 }
 
 // retryOrRevert 瞬时失败处置：窗口内 RETRY 重投等恢复；耗尽回退 DRAFT 供作者稍后重新发布。
-// 必须有耗尽兜底：JetStream 无死信，MaxDeliver 耗尽后消息被静默丢弃，帖子会永久卡 AUDITING。
+// 最后一次处理要回退帖子状态，不能仅把消息交给死信队列而让帖子卡在 AUDITING。
 func (c *PostConsumer) retryOrRevert(ctx context.Context, postID int64, reason string, cause error) (bool, error) {
 	if DeliveredFrom(ctx) >= uint64(c.maxRetry) {
 		return c.SetPostStatusDraft(ctx, postID, models.NewAuditInfo(reason), cause)

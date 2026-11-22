@@ -165,7 +165,7 @@ func (u *UserUsecaseImpl) UpdateUserProfile(ctx context.Context, req *userv1.Upd
 	}
 
 	// 单事务内逐字段更新，保证部分更新的原子性；
-	// PG 中存在的行即使值不变 UPDATE 也计 1 行，故任一更新 0 行即视为用户不存在，整体回滚
+	// 依赖 UPDATE 匹配行计数（值不变也计 1 行）：任一更新 0 行即视为用户不存在，整体回滚
 	err = u.DB.Transaction(func(tx *gorm.DB) error {
 		repo := u.Repo.WithTX(tx)
 
@@ -244,7 +244,7 @@ func (u *UserUsecaseImpl) UpdateUserAvatar(ctx context.Context, req *userv1.Upda
 	var oldAssetID string
 
 	// 旧值读取与更新在同一事务内，并发场景下返回的 old_asset_id 与实际被替换的头像一致；
-	// PG 中存在的行即使值不变 UPDATE 也计 1 行，故更新 0 行即视为用户不存在，整体回滚
+	// 依赖 UPDATE 匹配行计数（值不变也计 1 行）：更新 0 行即视为用户不存在，整体回滚
 	err = u.DB.Transaction(func(tx *gorm.DB) error {
 		repo := u.Repo.WithTX(tx)
 

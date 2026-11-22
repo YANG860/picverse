@@ -17,7 +17,7 @@ func main() {
 	flag.Parse()
 	cfg := config.Init(cfgPath)
 
-	// Outbox 轮询：待发消息 → NATS JetStream（事务性消息最终一致性的执行者）
+	// Outbox 轮询：待发消息 → RabbitMQ（事务性消息最终一致性的执行者）
 	outboxPoller, cleanupOutbox := gen.InitializePoller(cfg)
 	go outboxPoller.Start()
 

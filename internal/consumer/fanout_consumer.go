@@ -24,7 +24,7 @@ import (
 )
 
 // FanoutConsumer 关注流扇出消费者：消费 post 流发布消息，推拉分流——
-// 大V写发件箱缓存（pull 供给）、普通作者扇出粉丝收件箱。
+// 达到晋升线写发件箱缓存，跌破线且大V标识仍在时双写，其他情况扇出粉丝收件箱。
 // 与 DiscoverIndexConsumer 拆为独立 durable（失败隔离：各自重试预算/死信/进度，见 doc/internal/discover/discover.md）。
 type FanoutConsumer struct {
 	*MessageLoop[*postv1.PostMessage]
@@ -35,7 +35,7 @@ type FanoutConsumer struct {
 	HotPool     *cache.HotPoolCache
 	Dedup       commonv1.ProcessedMessageRepository
 
-	fanoutCap int64 // 大V晋升线（cfg.BigV.PromoteFollowers）：粉丝数 ≥ 该值写缓存走 pull，否则扇出
+	fanoutCap int64 // 大V晋升线（cfg.BigV.PromoteFollowers）
 
 	// 晋升回填参数（缓存 key 缺失时补承诺窗口历史，见 doc/internal/discover/discover.md）
 	retention     time.Duration // 承诺窗口（fanout.retention）：回填过滤窗口，与缓存截尾/收件箱保留期同口径
@@ -174,9 +174,9 @@ func (c *FanoutConsumer) handlePublishFanout(ctx context.Context, msg *postv1.Pu
 
 // dispatchPublishFanout 发布分流主体（含防抖动，见 discover.md）：
 // ① 粉丝 ≥ 晋升线：设/刷大V标识（mark_ttl 保持窗）→ 写发件箱缓存；
-// ② 粉丝 < 线但标识在（抖动保持期）：仍写缓存保供给连续（不刷新 TTL，自然过期回归扇出）；
-// ③ 粉丝 < 线且无标识：扇出收件箱。
-// 抖动/首帖双写由归并 post_id 去重兜底（宁重不漏）
+// ② 粉丝 < 线但标识在（抖动保持期）：当前帖写发件箱和收件箱，不刷新标识 TTL；
+// ③ 粉丝 < 线且无标识：仅扇出收件箱。
+// 双写由读侧按 post_id 去重。
 func (c *FanoutConsumer) dispatchPublishFanout(ctx context.Context, postID, authorID, createdAt, followers int64) error {
 	viaCache, err := c.shouldAppendToCache(ctx, authorID, followers)
 	if err != nil {
@@ -187,9 +187,21 @@ func (c *FanoutConsumer) dispatchPublishFanout(ctx context.Context, postID, auth
 		if err := c.backfillTimeline(ctx, authorID); err != nil {
 			return err
 		}
-		return c.appendOrFallback(ctx, postID, authorID, createdAt) // ①② 大V供给
+		appendErr := c.Timeline.Append(ctx, authorID, postID, createdAt)
+		if followers >= c.fanoutCap {
+			// 达到晋升线的新帖只走发件箱；写失败重投，不因 Redis 故障触发全量扇出。
+			if appendErr != nil {
+				return fmt.Errorf("fanout: append timeline (author %d, post %d): %w", authorID, postID, appendErr)
+			}
+			return nil
+		}
+		if appendErr != nil {
+			c.log.Warn("timeline cache append failed，保持期仍按计划写收件箱",
+				"author_id", authorID, "post_id", postID, "error", appendErr)
+		}
 	}
-	return c.fanoutToInbox(ctx, postID, authorID, createdAt) // ③ 普通作者
+	// 保持期和普通作者按计划扇出当前帖，不向收件箱回填旧帖。
+	return c.fanoutToInbox(ctx, postID, authorID, createdAt)
 }
 
 // backfillPageSize 晋升回填取数页大小（契约 common.v1.Cursor.limit < 1000，取 500 减往返）
@@ -290,8 +302,8 @@ func (c *FanoutConsumer) fetchWindowPosts(ctx context.Context, authorID int64) (
 
 // shouldAppendToCache 防抖动判定（①②③）：返回是否经发件箱缓存供给。
 // ① 粉丝 ≥ 晋升线：设/刷大V标识（覆盖刷新 TTL）→ 缓存；
-// ② 粉丝 < 线但标识在（保持期）→ 缓存（不续 TTL，窗口自然过期后回归③）；
-// ③ 粉丝 < 线且无标识 → 扇出。标识读写失败 → RETRY 重投（瞬时错误，不静默降级）
+// ② 粉丝 < 线但标识在（保持期）→ 仍写缓存，同时扇出当前帖（不续标识 TTL）；
+// ③ 粉丝 < 线且无标识 → 不写缓存。标识读写失败 → RETRY 重投（瞬时错误，不静默降级）
 func (c *FanoutConsumer) shouldAppendToCache(ctx context.Context, authorID, followers int64) (bool, error) {
 	if followers >= c.fanoutCap {
 		if err := c.Timeline.MarkBigV(ctx, authorID); err != nil {
@@ -306,24 +318,7 @@ func (c *FanoutConsumer) shouldAppendToCache(ctx context.Context, authorID, foll
 	return marked, nil
 }
 
-// appendOrFallback 大V供给：写发件箱缓存；失败 fallback 全量扇出（宁重不漏）：
-// 新口径下读侧"miss=收件箱路"，帖子必须有收件箱供给线，不允许因缓存故障丢失
-func (c *FanoutConsumer) appendOrFallback(ctx context.Context, postID, authorID, createdAt int64) error {
-	if err := c.Timeline.Append(ctx, authorID, postID, createdAt); err == nil {
-		return nil
-	} else {
-		c.log.Warn("timeline cache append failed，fallback 扇出",
-			"author_id", authorID, "post_id", postID, "error", err)
-	}
-
-	fans, err := c.fetchFollowers(ctx, authorID)
-	if err != nil {
-		return err
-	}
-	return c.Fanout.WriteInbox(ctx, postID, authorID, createdAt, fans)
-}
-
-// fanoutToInbox 普通作者扇出：拉全量粉丝写扩散（幂等 ON CONFLICT DO NOTHING，重投安全）。
+// fanoutToInbox 拉全量粉丝扇出当前帖（幂等 ON CONFLICT DO NOTHING，重投安全）。
 // 判定与拉取间粉丝小幅波动不设安全阀（秒级窗口差异个位数，多扇几行可接受，以判定为准）
 func (c *FanoutConsumer) fanoutToInbox(ctx context.Context, postID, authorID, createdAt int64) error {
 	fans, err := c.fetchFollowers(ctx, authorID)

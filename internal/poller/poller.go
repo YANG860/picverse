@@ -6,16 +6,13 @@ import (
 	"rednote/config"
 	common "rednote/internal/common/models"
 	commonv1 "rednote/internal/common/v1"
-	"rednote/packages/defaults"
 	"rednote/packages/logger"
-	mq "rednote/packages/mq"
+	"rednote/packages/mq"
+	"rednote/packages/trace"
 	"runtime/debug"
-	"strconv"
 	"sync"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"gorm.io/gorm"
 )
 
@@ -35,27 +32,12 @@ type OutBoxPoller struct {
 	ticker    *time.Ticker
 	batchSize int
 
-	// NOTIFY 唤醒通路（notify.go）：notifyURL 为空 = wake_disabled，退化为纯 ticker 轮询；
-	// wakeChans 每 worker 一个 cap=1 唤醒信号槽（未启用时永不来信号，行为即现状）
-	notifyURL string
-	wakeChans []chan struct{}
-
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
 func NewPoller(cfg *config.Config, db *gorm.DB, mq mq.MQClient, lf logger.LoggerFactory, repo commonv1.OutBoxRepository) *OutBoxPoller {
 	ctx, cancel := context.WithCancel(context.Background())
-
-	// NOTIFY 唤醒通路（默认启用）：wake_disabled 或缺 DSN 时 notifyURL 留空，只跑 ticker 兜底
-	notifyURL := ""
-	if !cfg.Poller.WakeDisabled {
-		notifyURL = cfg.Database.PG.URL
-	}
-	wakeChans := make([]chan struct{}, cfg.Poller.Workers)
-	for i := range wakeChans {
-		wakeChans[i] = make(chan struct{}, 1)
-	}
 
 	return &OutBoxPoller{
 		DB:   db,
@@ -70,9 +52,7 @@ func NewPoller(cfg *config.Config, db *gorm.DB, mq mq.MQClient, lf logger.Logger
 		publishTimeout: cfg.Poller.PublishTimeout,
 		batchSize:      cfg.Poller.BatchSize,
 
-		ticker:    time.NewTicker(cfg.Poller.Interval),
-		notifyURL: notifyURL,
-		wakeChans: wakeChans,
+		ticker: time.NewTicker(cfg.Poller.Interval),
 
 		ctx:    ctx,
 		cancel: cancel,
@@ -82,11 +62,7 @@ func NewPoller(cfg *config.Config, db *gorm.DB, mq mq.MQClient, lf logger.Logger
 func (p *OutBoxPoller) Start() {
 	p.log.InfoContext(p.ctx, "poller starting")
 	for i := 0; i < p.workers; i++ {
-		wake := p.wakeChans[i]
-		p.wg.Go(func() { p.Work(wake) })
-	}
-	if p.notifyURL != "" {
-		p.wg.Go(p.listenLoop)
+		p.wg.Go(p.Work)
 	}
 	/* go func() {
 		for range time.NewTicker(10 * time.Second).C {
@@ -103,9 +79,8 @@ func (p *OutBoxPoller) Close() {
 	p.wg.Wait()
 }
 
-// Work 出箱 worker：ticker 到期或 NOTIFY 唤醒（wake）时执行一轮 drain。
-// ticker 是兜底（丢通知/断连/延迟消息到期都靠它），唤醒只把平均时延从 interval/2 压到毫秒级。
-func (p *OutBoxPoller) Work(wake <-chan struct{}) {
+// Work 出箱 worker：ticker 到期执行一轮 drain，消息投递时延为 interval 量级。
+func (p *OutBoxPoller) Work() {
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -118,7 +93,6 @@ func (p *OutBoxPoller) Work(wake <-chan struct{}) {
 		case <-p.ctx.Done():
 			return
 		case <-p.ticker.C:
-		case <-wake:
 		}
 
 		p.drain()
@@ -126,7 +100,7 @@ func (p *OutBoxPoller) Work(wake <-chan struct{}) {
 }
 
 // drain 一轮出箱投递：单事务内 Poll 认领一批（FOR UPDATE SKIP LOCKED）→ dispatch 发送 →
-// 失败累加重试计数、成功置 DONE，事务提交保证状态与发送结果一致。
+// 失败累加重试计数、broker 确认成功才置 DONE。确认后事务提交失败仍可能重发，由消费端幂等兜底。
 func (p *OutBoxPoller) drain() {
 	affected := 0
 	err := p.DB.Transaction(func(tx *gorm.DB) error {
@@ -159,45 +133,13 @@ func (p *OutBoxPoller) drain() {
 }
 
 func (p *OutBoxPoller) sendMsg(ctx context.Context, msgEntry *common.OutBoxEntry) error {
-	// ctx 已取消（关闭或超时）时不再发出新消息，避免关闭期间产生新的 in-flight 消息
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	headers := nats.Header{}
-	traceID := msgEntry.TraceID
-	if traceID != "" {
-		headers.Set(defaults.TraceIDKey, traceID)
-	}
-	headers.Set(defaults.SendAtKey, strconv.FormatInt(msgEntry.SendAt, 10))
-
-	id := msgEntry.ID
-	headers.Set(defaults.MessageIDKey, strconv.FormatInt(id, 10))
-
-	for k, v := range msgEntry.Header {
-		headers.Set(k, v)
-	}
-
-	future, err := p.MQ.GetStream().PublishMsgAsync(&nats.Msg{
+	return p.MQ.Send(trace.WithTraceID(ctx, msgEntry.TraceID), &mq.MQMessage{
+		ID:      msgEntry.ID,
 		Subject: msgEntry.Subject,
-		Header:  headers,
-		Data:    msgEntry.Payload,
-	},
-		// MsgID 与 Send 直发路径对齐：broker 端去重，堵发布重试双发
-		jetstream.WithMsgID(strconv.FormatInt(id, 10)),
-	)
-
-	if err != nil {
-		return err
-	}
-
-	// 消息已发出，必须等待 ack future 的真实结果，不能因 ctx 超时提前返回：
-	select {
-	case err := <-future.Err():
-		return err
-	case <-future.Ok():
-		return nil
-	}
+		SendAt:  msgEntry.SendAt,
+		Header:  msgEntry.Header,
+		PayLoad: msgEntry.Payload,
+	})
 }
 
 func (p *OutBoxPoller) dispatch(ctx context.Context, entries []*common.OutBoxEntry) (successes []int64, failures []int64) {
@@ -208,7 +150,8 @@ func (p *OutBoxPoller) dispatch(ctx context.Context, entries []*common.OutBoxEnt
 	}
 
 	results := make(chan result, len(entries))
-	ctx, cancel := context.WithTimeout(p.ctx, p.publishTimeout)
+	ctx, cancel := context.WithTimeout(ctx, p.publishTimeout)
+	defer cancel()
 	wg := sync.WaitGroup{}
 
 	for _, e := range entries {
@@ -221,7 +164,6 @@ func (p *OutBoxPoller) dispatch(ctx context.Context, entries []*common.OutBoxEnt
 		})
 	}
 
-	defer cancel()
 	wg.Wait()
 	close(results)
 

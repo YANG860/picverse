@@ -9,7 +9,7 @@ type Config struct {
 	Database  DatabaseConfig  `mapstructure:"database"`
 	Server    ServerConfig    `mapstructure:"server"`
 	S3        S3Config        `mapstructure:"s3"`
-	JetStream JetStreamConfig `mapstructure:"jetstream"`
+	RabbitMQ  RabbitMQConfig  `mapstructure:"rabbitmq"`
 	Poller    PollerConfig    `mapstructure:"poller"`
 	Consumer  ConsumerConfig  `mapstructure:"consumer"`
 	Logger    LoggerConfig    `mapstructure:"logger"`
@@ -100,10 +100,9 @@ type PostConfig struct {
 
 // BigVConfig 大V判定配置（发帖侧分流阈值，见 doc/internal/discover/discover.md）
 type BigVConfig struct {
-	// PromoteFollowers 大V晋升线（粉丝数 ≥ 该值写发件箱缓存走 pull，否则扇出收件箱），0 使用默认 5000
+	// PromoteFollowers 大V晋升线：达线写发件箱；低于该值扇出收件箱，0 使用默认 5000。
 	PromoteFollowers int64 `mapstructure:"promote_followers"`
-	// MarkTTL 大V标识 TTL（防抖动保持窗）：晋升后至少该时长维持大V供给路径，
-	// 粉丝数抖动不切换供给线；跌破线后标识自然过期回归扇出，0 使用默认 7 天
+	// MarkTTL 大V标识 TTL：跌破晋升线但标识仍在时，当前帖同时写发件箱和收件箱，不续标识 TTL；0 使用默认 7 天。
 	MarkTTL time.Duration `mapstructure:"mark_ttl"`
 }
 
@@ -190,10 +189,12 @@ type JWTConfig struct {
 	RefreshExpire time.Duration `mapstructure:"refresh_expire"`
 }
 
+// DatabaseConfig 主库连接配置（MySQL 8；迁移前为 PostgreSQL）
 type DatabaseConfig struct {
-	PG struct {
+	MySQL struct {
+		// URL MySQL DSN：user:pass@tcp(host:port)/db?charset=utf8mb4&parseTime=true&loc=Local
 		URL string `mapstructure:"url"`
-	} `mapstructure:"pg"`
+	} `mapstructure:"mysql"`
 }
 
 type SnowFlakeConfig struct {
@@ -272,8 +273,8 @@ type LoggerConfig struct {
 	Std bool `mapstructure:"std"`
 }
 
-type JetStreamConfig struct {
-	Url string `mapstructure:"url"`
+type RabbitMQConfig struct {
+	URL string `mapstructure:"url"`
 }
 
 type PollerConfig struct {
@@ -282,16 +283,13 @@ type PollerConfig struct {
 	BatchSize      int           `mapstructure:"batch_size"`
 	MaxRetry       int           `mapstructure:"max_retry"`
 	PublishTimeout time.Duration `mapstructure:"publish_timeout"`
-	// WakeDisabled 关闭 LISTEN/NOTIFY 唤醒通路（默认启用）：
-	// 关闭后退化为纯 ticker 轮询，语义不变、仅时延回到 interval/2 量级（运维 kill-switch）
-	WakeDisabled bool `mapstructure:"wake_disabled"`
 }
 
 type ConsumerConfig struct {
 	Media    MediaConsumerConfig    `mapstructure:"media"`
 	Post     PostConsumerConfig     `mapstructure:"post"`
 	Discover DiscoverConsumerConfig `mapstructure:"discover"`
-	// HandleTimeout 单条消息处理超时（防挂死阻塞消息循环，超时 Nak 重投），0 使用默认 30s
+	// HandleTimeout 单条消息处理超时，0 使用默认 30s
 	HandleTimeout time.Duration `mapstructure:"handle_timeout"`
 }
 
@@ -307,14 +305,14 @@ type PostConsumerConfig struct {
 	WorkingDir string `mapstructure:"working_dir"`
 }
 
-// DiscoverConsumerConfig 搜推消费者配置：索引同步与关注流扇出拆为独立 durable consumer
+// DiscoverConsumerConfig 搜推消费者配置：索引同步与关注流扇出拆为独立队列
 // （失败隔离：各自重试预算/死信/进度，见 doc/internal/discover/discover.md）
 type DiscoverConsumerConfig struct {
 	Index  DiscoverConsumerItem `mapstructure:"index"`
 	Fanout DiscoverConsumerItem `mapstructure:"fanout"`
 }
 
-// DiscoverConsumerItem 单个搜推消费者的 durable 名与重试上限
+// DiscoverConsumerItem 单个搜推队列名称与投递次数上限
 type DiscoverConsumerItem struct {
 	Name     string `mapstructure:"name"`
 	MaxRetry int    `mapstructure:"max_retry"`

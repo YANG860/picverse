@@ -350,7 +350,7 @@ func TestBFFDeRefMediaFile(t *testing.T) {
 	t.Run("发送失败归为 InternalError", func(t *testing.T) {
 		u := &BFFUsecaseImpl{
 			Repo: &DownstreamRepo{},
-			MQ:   &fakeMQClient{sendErr: errors.New("nats: no responders")},
+			MQ:   &fakeMQClient{sendErr: errors.New("RabbitMQ publish failed")},
 			log:  slog.Default(),
 		}
 		assert.Equal(t, errmsg.InternalError.Code, u.DeRefMediaFile(context.Background(), "a9").GetCode())

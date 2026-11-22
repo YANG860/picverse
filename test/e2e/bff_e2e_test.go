@@ -1,7 +1,7 @@
 // BFF 聚合网关端到端测试：注册/登录生命周期 → 上传挂载（引用计数） → 草稿全周期
 // → 删帖计数回收 → 可见性判定与列表分页。
 //
-// 前置条件（全栈部署）：BFF、auth/user/media/post 服务、PostgreSQL、JetStream（含 poller、
+// 前置条件（全栈部署）：BFF、auth/user/media/post 服务、数据库、RabbitMQ（含 poller、
 // media/post consumer）、MinIO 均已运行；默认头像资产 default-avatar 已预置（未预置时
 // 注册类用例跳过并给出恢复条件）。引用计数副作用经 media.GetMediaAssets 内部接口直查
 // ref_count（免 DB 连接）；MQ 异步链路（卸载/删帖回收）用轮询等待最终一致。
@@ -21,14 +21,11 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
-	"strconv"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	jwtlib "github.com/golang-jwt/jwt/v5"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -45,6 +42,8 @@ import (
 	"rednote/packages/defaults"
 	"rednote/packages/errmsg"
 	"rednote/packages/jwt"
+	"rednote/packages/logger"
+	"rednote/packages/mq"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -862,7 +861,7 @@ func TestBFFE2EIdempotency(t *testing.T) {
 		require.False(t, cr.Msg.GetFail())
 		require.Equal(t, int64(2), refCount(t, media, asset), "双槽位挂载 +2")
 
-		// 双投同业务 message_id、不同 broker MsgID 的 deref 消息（绕开 broker 去重，专测消费端幂等）
+		// RabbitMQ 不按消息 ID 去重，双投同一消息验证消费端幂等。
 		e2ePublishDerefTwice(t, asset)
 
 		// 幂等生效 = 只减一次 → 稳定 1；若无幂等会到 0（区分度明确）
@@ -871,34 +870,24 @@ func TestBFFE2EIdempotency(t *testing.T) {
 	})
 }
 
-// e2ePublishDerefTwice 向 media 流投递两条同业务 message_id、不同 broker MsgID 的 DerefMedia
+// e2ePublishDerefTwice 向 RabbitMQ 发送两条消息 ID 相同的 DerefMedia。
 func e2ePublishDerefTwice(t *testing.T, assetID string) {
 	t.Helper()
-	addr := e2eAddr("NATS_E2E_ADDR", config.Init("../../config/").JetStream.Url)
-	nc, err := nats.Connect(addr)
-	require.NoError(t, err, "连接 JetStream（NATS_E2E_ADDR 或 config）")
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	require.NoError(t, err)
+	cfg := *config.Init("../../config/")
+	cfg.RabbitMQ.URL = e2eAddr("RABBITMQ_E2E_ADDR", cfg.RabbitMQ.URL)
+	lf, loggerCleanup := logger.NewLoggerFactory(&config.Config{})
+	t.Cleanup(loggerCleanup)
+	client, cleanup := mq.NewRabbitMQClient(&cfg, lf)
+	t.Cleanup(cleanup)
 
-	var msg mediav1.MediaMessage
-	msg.Payload = &mediav1.MediaMessage_DerefMedia{DerefMedia: &mediav1.DerefMedia{AssetId: assetID}}
-	payload, err := proto.Marshal(&msg)
+	msg := &mediav1.MediaMessage{
+		Payload: &mediav1.MediaMessage_DerefMedia{DerefMedia: &mediav1.DerefMedia{AssetId: assetID}},
+	}
+	payload, err := proto.Marshal(msg)
 	require.NoError(t, err)
-
-	// 业务 message_id 同轮相同（消费端去重键）、跨轮唯一（避免历史去重记录误挡）；
-	// broker MsgID 不同（绕开 broker 去重，专测消费端幂等）
-	bizMsgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	for i := 0; i < 2; i++ {
-		_, err = js.PublishMsg(context.Background(), &nats.Msg{
-			Subject: defaults.MediaMessageStream,
-			Header: nats.Header{
-				defaults.MessageIDKey: []string{bizMsgID},
-				defaults.SendAtKey:    []string{strconv.FormatInt(time.Now().UnixMilli(), 10)},
-			},
-			Data: payload,
-		}, jetstream.WithMsgID(fmt.Sprintf("e2e-dup-%d", time.Now().UnixNano()+int64(i))))
-		require.NoError(t, err)
+	out := &mq.MQMessage{ID: time.Now().UnixNano(), Subject: defaults.MediaMessageStream, PayLoad: payload}
+	for i := range 2 {
+		require.NoError(t, client.Send(context.Background(), out), "RabbitMQ 发送第 %d 条解引用消息", i+1)
 	}
 }
 

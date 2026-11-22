@@ -57,7 +57,7 @@ type MediaFile struct {
 	Width  int64               `gorm:"type:bigint;not null;comment:宽度" json:"width"`
 
 	// 元数据
-	MediaMetaData datatypes.JSONMap `gorm:"type:jsonb;not null;default:'{}';comment:元数据" json:"meta_data"`
+	MediaMetaData datatypes.JSONMap `gorm:"type:json;not null;default:'{}';comment:元数据" json:"meta_data"`
 }
 
 // TableName 指定表名

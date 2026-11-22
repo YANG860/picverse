@@ -1,50 +1,32 @@
-# mq — NATS JetStream 客户端
+# mq — RabbitMQ 客户端
 
-代码：`packages/mq/`（`client.go`、`message.go`）。
-
-封装 NATS JetStream 的消息发送，区分**非事务性**（立即发送）与**事务性**（写 Outbox）两种模式。
+`packages/mq/` 隔离业务消息与 AMQP 协议。Wire 注入 `*mq.RabbitMQClient`，测试可以注入 `test/testmq`。连接地址取 `rabbitmq.url`，首次发布或订阅时连接；仅写 Outbox 不会连接 broker。
 
 ## MQMessage
 
-`mq.MQMessage` 是统一的消息载体：
-
 | 字段 | 说明 |
 | --- | --- |
-| `ID` | 雪花 ID（消息唯一 ID，作为 JetStream 去重 `MsgID`） |
-| `Subject` | NATS 主题 |
-| `SendAt` | 发送时间（unix 毫秒），延时消息靠它 |
+| `ID` | 雪花 ID，映射为 AMQP `MessageId` 与 `message_id` 头；重试时须保留 |
+| `Subject` | RabbitMQ routing key，如 `media`、`post` |
+| `SendAt` | 计划发送时间，Unix 毫秒；仅 Outbox 按此调度 |
 | `Header` | 自定义消息头 |
-| `PayLoad` | protobuf 序列化的消息体 |
+| `PayLoad` | Protobuf 序列化消息体 |
 
-构造与修饰：
-- `NewMQMessage(subject, header, payload)` — 序列化 proto 并生成雪花 ID。
-- `WithDelay(t)` — 把 `SendAt` 推后 `t`（延时消息）。
-- `WithID(id)` — 覆盖消息 ID。
+`NewMQMessage(subject, header, payload)` 序列化并生成雪花 ID；`WithID(id)` 可覆盖 ID，`WithDelay(t)` 后移 `SendAt`。
 
-## MQClient（接口）
+## MQClient
 
-`mq.MQClient` 抽象客户端的四个方法 `Send` / `SendTX` / `GetStream` / `Close`，
-生产实现为 `*JetStreamClient`（wire 中 `Bind` 到接口）；单元测试注入
-`test/testmq` 的内存模拟实现。
+- `Send(ctx, msg)`：立即发布持久消息，不写 Outbox。检查 `mandatory` 退回与 publisher confirm；超时或连接断开时结果可能未知，重发必须沿用原 ID。RabbitMQ 不按 `MessageId` 去重。
+- `SendTX(ctx, msg, tx)`：只在调用方事务中写 `out_box_entries`，后续由 [Poller](../../internal/poller/poller.md) 读取并发布。
+- `Subscribe(ctx, group, handle)`：按消费组队列订阅，手动确认，单通道 prefetch 为 1。回调应结算 `Delivery` 或返回结算错误；取消 ctx 后等待返回的 `done` 结束消费。运行期间断线会尝试重新订阅。
+- `Close()`：关闭 broker 连接；调用前应停止订阅。
 
-## JetStreamClient
+## 拓扑和运维
 
-`NewJetStreamClient(cfg, lf)` 建立连接（`cfg.JetStream.Url`），返回 `(*JetStreamClient, cleanup)`。
+首次建连声明持久 `rednote.events` topic exchange、四组 quorum queues 及其绑定。`media.#` 绑定媒体组；`post.#` 同时绑定帖子处理、搜索索引、关注流扇出三组。同组实例竞争消费，跨组独立收消息。
 
-### Send（非事务性）
-- **立即**发布到 JetStream，不进 Outbox，不处理延时。
-- 消息头写入 `message_id` / `trace_id` / `send_at`，并合并自定义 `Header`。
-- 使用 `WithMsgID(雪花ID)` 启用服务端去重。
-- 用 `PublishMsg` 同步发布，失败记录错误日志并返回。
+每组有四个固定 TTL 重试队列 `<name>.retry.{1000,2000,3000,5000}`，只回原队列；`<name>.dead` 保留畸形或超限消息。`rednote_attempt` 记录应用重试次数，broker 因连接中断而原样重投时不会增加。重试或死信副本确认后才 ACK 原投递。
 
-### SendTX（事务性）
-- 把消息写入 **`out_box_entries` 表**（同一事务 `tx`），由 [poller](../../internal/poller/poller.md) 异步投递。
-- 支持延时（`SendAt`），事务提交后才可能被投递。
-- `trace_id` 优先取消息头，否则从 ctx 提取。
-- 这是"本地事务成功 ⇔ 消息最终发出"的关键。
+上线前应为 `.retry.*` quorum queues 配置并验证 RabbitMQ `dead-letter-strategy: at-least-once` 策略；代码已声明 `reject-publish`，但 Compose 不会自动配置该策略。单节点 Compose 不具备故障切换能力。常规队列不保留已 ACK 消息供回放。
 
-### 其他
-- `GetStream()` — 暴露底层 `jetstream.JetStream`（供 poller 直接 `PublishMsgAsync`）。
-- `Close()` — 关闭连接。
-
-异步发布 ack future 设有超时 `asyncPublishAckTimeout = 5s`，避免 ack 丢失时 future 永不 resolve。
+运行 `go run ./scripts/mqprobe -config ./config/` 查看就绪消息数/消费者数；在管理界面查看未确认消息数。该探针复用适配层，会幂等声明拓扑。

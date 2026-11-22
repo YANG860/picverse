@@ -20,7 +20,6 @@ import (
 	"rednote/packages/errmsg"
 	"rednote/test/testredis"
 
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,6 +70,7 @@ func (f *fakeUserClient) GetFollowers(_ context.Context, _ *connect.Request[user
 type fakeFanout struct {
 	discoverv1.FanoutRepo
 	writeErr     error
+	writeCalls   int
 	gotPostID    int64
 	gotAuthorID  int64
 	gotCreatedAt int64
@@ -78,6 +78,7 @@ type fakeFanout struct {
 }
 
 func (f *fakeFanout) WriteInbox(_ context.Context, postID, authorID, postCreatedAt int64, followerUIDs []int64) error {
+	f.writeCalls++
 	if f.writeErr != nil {
 		return f.writeErr
 	}
@@ -238,18 +239,21 @@ func TestHandlePublishFanout_NoOverflowValve(t *testing.T) {
 	assert.Zero(t, tl.appends, "不转 pull")
 }
 
-// TestHandlePublishFanout_AppendFallback 大V写缓存失败：fallback 全量扇出（宁重不漏，不允许无供给线）
-func TestHandlePublishFanout_AppendFallback(t *testing.T) {
-	u := &fakeUserClient{followers: 100, pages: [][]string{{"2001"}}}
+// TestHandlePublishFanout_AppendFailureRetries 达到晋升线时，发件箱追加失败只重投，不扇出。
+func TestHandlePublishFanout_AppendFailureRetries(t *testing.T) {
+	u := &fakeUserClient{followers: 3, pages: [][]string{{"2001"}}}
 	fo := &fakeFanout{}
-	tl := &fakeTimeline{appendErr: errors.New("redis down")}
+	appendErr := errors.New("redis down")
+	tl := &fakeTimeline{keyExists: true, appendErr: appendErr}
 	c := newTestFanoutConsumer(nil, u, fo, tl, &fakeDedup{applied: true})
 
 	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
-	require.NoError(t, err)
-	assert.True(t, ack)
-
-	assert.Equal(t, []int64{2001}, fo.gotFans, "缓存写失败降级扇出，保证收件箱供给线")
+	require.ErrorIs(t, err, appendErr)
+	assert.False(t, ack)
+	assert.Equal(t, 1, tl.markCnt)
+	assert.Zero(t, tl.appends)
+	assert.Zero(t, fo.writeCalls, "不得因缓存失败写收件箱")
+	assert.Len(t, u.pages, 1, "不得因缓存失败拉取粉丝列表")
 }
 
 // TestHandlePublishFanout_DedupSkip 重复投递：去重跳过，无副作用
@@ -331,25 +335,61 @@ func TestHandlePublishFanout_CreatedAtDegraded(t *testing.T) {
 	assert.Equal(t, int64(0), fo.gotCreatedAt, "created_at 非法降级 0")
 }
 
-// TestHandlePublishFanout_DebounceMarked 防抖动②：粉丝跌破线但标识在（保持期）——
-// 仍写缓存保供给连续，不刷新 TTL（markCnt 不变），不扇出
+// TestHandlePublishFanout_DebounceMarked 粉丝跌破线但标识仍在：仅当前帖双写，不续标识 TTL。
 func TestHandlePublishFanout_DebounceMarked(t *testing.T) {
-	u := &fakeUserClient{followers: 2, pages: [][]string{{"2001"}}}
+	u := &fakeUserClient{followers: 2, pages: [][]string{{"2001"}, {"2002"}}}
 	fo := &fakeFanout{}
-	tl := &fakeTimeline{marked: true, markCnt: 1} // 保持期内（此前晋升过）
-	d := &fakeDedup{applied: true}
-	c := newTestFanoutConsumer(nil, u, fo, tl, d)
+	tl := &fakeTimeline{marked: true, markCnt: 1, keyExists: true}
+	c := newTestFanoutConsumer(nil, u, fo, tl, &fakeDedup{applied: true})
 
 	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
 	require.NoError(t, err)
 	assert.True(t, ack)
-
-	assert.Equal(t, 1, tl.appends, "标识在：仍写发件箱缓存")
-	assert.Zero(t, fo.gotPostID, "不扇出收件箱")
+	assert.Equal(t, 1, tl.appends)
+	assert.Equal(t, 1, fo.writeCalls)
+	assert.Equal(t, int64(1700000000000000001), tl.gotPostID)
+	assert.Equal(t, int64(1700000000000000002), tl.gotAuthorID)
+	assert.Equal(t, int64(1700000000123), tl.gotCreatedAt)
+	assert.Equal(t, tl.gotPostID, fo.gotPostID)
+	assert.Equal(t, tl.gotAuthorID, fo.gotAuthorID)
+	assert.Equal(t, tl.gotCreatedAt, fo.gotCreatedAt)
+	assert.Equal(t, []int64{2001, 2002}, fo.gotFans)
 	assert.Equal(t, 1, tl.markCnt, "不刷新 TTL（MarkBigV 不调用）")
 }
 
-// TestHandlePublishFanout_DebounceSequence 防抖动时序：晋升设标识 → 跌破线仍缓存（TTL 不续）→
+func TestHandlePublishFanout_DebounceAppendFailure(t *testing.T) {
+	u := &fakeUserClient{followers: 2, pages: [][]string{{"2001"}}}
+	fo := &fakeFanout{}
+	tl := &fakeTimeline{marked: true, keyExists: true, appendErr: errors.New("redis down")}
+	c := newTestFanoutConsumer(nil, u, fo, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.NoError(t, err)
+	assert.True(t, ack)
+	assert.Zero(t, tl.appends)
+	assert.Zero(t, tl.markCnt)
+	assert.Equal(t, 1, fo.writeCalls, "缓存失败也只扇出一次")
+	assert.Equal(t, int64(1700000000000000001), fo.gotPostID)
+	assert.Equal(t, []int64{2001}, fo.gotFans)
+}
+
+func TestHandlePublishFanout_DebounceInboxFailure(t *testing.T) {
+	u := &fakeUserClient{followers: 2, pages: [][]string{{"2001"}}}
+	writeErr := errors.New("inbox database down")
+	fo := &fakeFanout{writeErr: writeErr}
+	tl := &fakeTimeline{marked: true, keyExists: true}
+	c := newTestFanoutConsumer(nil, u, fo, tl, &fakeDedup{applied: true})
+
+	ack, err := c.handlePublishFanout(context.Background(), fanoutMsg(), testMsgID)
+	require.ErrorIs(t, err, writeErr)
+	assert.False(t, ack, "不能因为写了缓存就确认消息")
+	assert.Equal(t, 1, fo.writeCalls)
+	assert.Equal(t, 1, tl.appends)
+	assert.Equal(t, int64(1700000000000000001), tl.gotPostID)
+	assert.Zero(t, tl.markCnt)
+}
+
+// TestHandlePublishFanout_DebounceSequence 防抖动时序：晋升设标识 → 跌破线双写（TTL 不续）→
 // 标识过期回归扇出；再次晋升重设标识
 func TestHandlePublishFanout_DebounceSequence(t *testing.T) {
 	u := &fakeUserClient{followers: 5, pages: [][]string{{"2001"}}}
@@ -366,24 +406,28 @@ func TestHandlePublishFanout_DebounceSequence(t *testing.T) {
 	assert.True(t, tl.marked, "晋升设标识")
 	assert.Equal(t, 1, tl.markCnt)
 	assert.Equal(t, 1, tl.appends)
+	assert.Zero(t, fo.writeCalls, "达到晋升线只写缓存")
 
-	// ② 跌破线、标识在（保持期）：仍缓存、不续 TTL、不扇出
+	// ② 跌破线、标识在（保持期）：双写，不续标识 TTL
 	u.followers = 2
 	ack, err = c.handlePublishFanout(ctx, fanoutMsg(), testMsgID)
 	require.NoError(t, err)
 	assert.True(t, ack)
 	assert.Equal(t, 2, tl.appends, "保持期：仍写缓存")
 	assert.Equal(t, 1, tl.markCnt, "保持期：TTL 不续")
-	assert.Zero(t, fo.gotPostID)
+	assert.Equal(t, 1, fo.writeCalls, "保持期：新帖同时扇出")
 
-	// 标识过期（模拟 mark_ttl 到期）
+	// 标识过期（模拟 mark_ttl 到期），发件箱 key 仍然存在。
 	tl.marked = false
+	tl.keyExists = true
+	u.pages = [][]string{{"2001"}}
 
 	// ③ 跌破线且标识过期：回归扇出
 	ack, err = c.handlePublishFanout(ctx, fanoutMsg(), testMsgID)
 	require.NoError(t, err)
 	assert.True(t, ack)
-	assert.Equal(t, int64(1700000000000000001), fo.gotPostID, "标识过期：回归 fanout 扇出")
+	assert.Equal(t, 2, fo.writeCalls, "标识过期：回归 fanout 扇出")
+	assert.Equal(t, []int64{2001}, fo.gotFans)
 	assert.Equal(t, 2, tl.appends)
 
 	// ④ 再次晋升：重设标识 + 写缓存
@@ -393,6 +437,7 @@ func TestHandlePublishFanout_DebounceSequence(t *testing.T) {
 	assert.True(t, ack)
 	assert.Equal(t, 2, tl.markCnt, "再次晋升重设标识（覆盖刷新）")
 	assert.Equal(t, 3, tl.appends)
+	assert.Equal(t, 2, fo.writeCalls, "再次达到晋升线不再扇出")
 }
 
 // TestHandlePublishFanout_MarkError 标识读写失败 → RETRY 重投（瞬时错误语义，不静默降级）
@@ -500,7 +545,7 @@ func TestHandlePublishFanout_BackfillExhaustedDegrade(t *testing.T) {
 	c := newTestFanoutConsumer(p, u, fo, tl, &fakeDedup{applied: true})
 
 	// maxRetry=5 的第 5 次投递：耗尽即降级
-	ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+	ctx := withDelivered(context.Background(), 5)
 	ack, err := c.handlePublishFanout(ctx, fanoutMsg(), testMsgID)
 	require.NoError(t, err)
 	assert.True(t, ack)

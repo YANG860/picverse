@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -40,8 +39,7 @@ func TestClassifyErr(t *testing.T) {
 	assert.Equal(t, ACK, classifyErr(fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", errBizFail))), "哨兵穿透 wrap 链")
 }
 
-// TestRetryDelay NakWithDelay 逐条退避：按投递序号取 ConsumerRetryBackOff，超出沿用末值。
-// 不用 consumer 级 BackOff 的原因见 HandleMessage 注释（BackOff 会覆盖 AckWait → 在途重投）
+// TestRetryDelay 按投递序号取 ConsumerRetryBackOff，超出沿用末值。
 func TestRetryDelay(t *testing.T) {
 	cases := []struct {
 		delivered uint64
@@ -55,9 +53,9 @@ func TestRetryDelay(t *testing.T) {
 		{99, 5 * time.Second},
 	}
 	for _, c := range cases {
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: c.delivered})
+		ctx := withDelivered(context.Background(), c.delivered)
 		assert.Equal(t, c.want, retryDelay(ctx), "第 %d 次投递失败后的退避", c.delivered)
 	}
-	// 元数据缺失（直接构造的测试基座/非 JetStream 消息）：按首次处理
+	// 投递次数缺失时按首次处理
 	assert.Equal(t, time.Second, retryDelay(context.Background()))
 }

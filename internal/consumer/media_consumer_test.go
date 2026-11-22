@@ -20,7 +20,6 @@ import (
 	"rednote/packages/oss"
 
 	"github.com/disintegration/imaging"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gen"
@@ -144,7 +143,7 @@ func TestHandleUploadMedia(t *testing.T) {
 		s3 := &fakeUploadS3{exist: false}
 		c := newUploadMediaConsumer(repo, s3)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ctx := withDelivered(context.Background(), 1)
 		ack, err := c.HandleUploadMedia(ctx, msg)
 		require.NoError(t, err)
 		assert.False(t, ack, "窗口内 RETRY 退避重投（直传进行中）")
@@ -158,7 +157,7 @@ func TestHandleUploadMedia(t *testing.T) {
 		s3 := &fakeUploadS3{exist: false}
 		c := newUploadMediaConsumer(repo, s3)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+		ctx := withDelivered(context.Background(), 5)
 		ack, err := c.HandleUploadMedia(ctx, msg)
 		// 判失败是真实失败（不是业务裁决）：ACK 结束消息，同时带出原因让消息循环记 ERROR 可追溯
 		require.Error(t, err)
@@ -549,9 +548,7 @@ func TestWaitObject(t *testing.T) {
 	})
 }
 
-// TestProcessAsset_RetryExhausted 处理链重试耗尽兜底：MaxDeliver 用尽后若仍 RETRY，JetStream 会静默丢弃
-// 消息（本服务未配死信），资产将永久卡在 PROCESSING（前端一直显示处理中、无告警）。
-// 因此耗尽时必须把在途资产判为 FAILED 并 ACK。
+// TestProcessAsset_RetryExhausted 验证最后一次投递失败时资产进入 FAILED，而不是卡在 PROCESSING。
 func TestProcessAsset_RetryExhausted(t *testing.T) {
 	const assetID = int64(7001)
 
@@ -560,7 +557,7 @@ func TestProcessAsset_RetryExhausted(t *testing.T) {
 		s3 := &fakeProcessS3{downloadErr: errors.New("s3 unreachable")}
 		c := newProcessAssetConsumer(repo, s3)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ctx := withDelivered(context.Background(), 1)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.Error(t, err)
 		assert.False(t, ack, "窗口内应 RETRY 退避重投")
@@ -573,7 +570,7 @@ func TestProcessAsset_RetryExhausted(t *testing.T) {
 		s3 := &fakeProcessS3{downloadErr: errors.New("s3 unreachable")}
 		c := newProcessAssetConsumer(repo, s3)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+		ctx := withDelivered(context.Background(), 5)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "retry window exhausted", "错误信息须带判失败原因（ERROR 日志追溯）")
@@ -590,7 +587,7 @@ func TestProcessAsset_RetryExhausted(t *testing.T) {
 		s3 := &fakeProcessS3{downloadErr: errors.New("s3 unreachable")}
 		c := newProcessAssetConsumer(repo, s3)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+		ctx := withDelivered(context.Background(), 5)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.NoError(t, err)
 		assert.True(t, ack)
@@ -665,7 +662,7 @@ func TestProcessAsset_Audit(t *testing.T) {
 		mod := &fakeImageModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
 		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ctx := withDelivered(context.Background(), 1)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.Error(t, err)
 		assert.False(t, ack, "窗口内 RETRY 等审核服务恢复")
@@ -679,7 +676,7 @@ func TestProcessAsset_Audit(t *testing.T) {
 		mod := &fakeImageModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
 		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 5})
+		ctx := withDelivered(context.Background(), 5)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.Error(t, err)
 		assert.True(t, ack, "判失败后 ACK")
@@ -705,7 +702,7 @@ func TestProcessAsset_Audit(t *testing.T) {
 		mod := &fakeImageModerator{res: &cms.Result{Suggestion: cms.SuggestionBlock}}
 		c := newProcessAssetConsumerWithAuditor(repo, s3, mod)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: 1})
+		ctx := withDelivered(context.Background(), 1)
 		ack, err := c.ProcessAsset(ctx, assetID, "rednote", "origin.jpg", "9001", nil)
 		require.Error(t, err)
 		assert.False(t, ack, "清理失败不得置终态（否则违规对象残留）")

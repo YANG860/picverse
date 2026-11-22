@@ -6,38 +6,29 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 
 	postv1 "rednote/gen/go/post/v1"
 )
 
-// fakeMsg jetstream.Msg 测试桩：记录 Ack/Nak 调用（body 留空，默认空 proto 消息可解析）
+// fakeMsg 记录消息结算操作（body 留空，默认空 proto 消息可解析）。
 type fakeMsg struct {
 	acked     bool
 	naked     bool
 	nakDelay  time.Duration
-	delivered uint64 // >0 时 Metadata 返回该投递序号（0 模拟元数据缺失）
+	delivered uint64 // 0 模拟投递次数缺失
 }
 
-func (f *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
-	if f.delivered == 0 {
-		return nil, nil
-	}
-	return &jetstream.MsgMetadata{NumDelivered: f.delivered}, nil
+func (f *fakeMsg) Attempt() uint64      { return f.delivered }
+func (f *fakeMsg) Data() []byte         { return nil }
+func (f *fakeMsg) Header(string) string { return "" }
+func (f *fakeMsg) Ack() error           { f.acked = true; return nil }
+func (f *fakeMsg) RetryAfter(_ context.Context, d time.Duration) error {
+	f.naked = true
+	f.nakDelay = d
+	return nil
 }
-func (f *fakeMsg) Data() []byte                       { return nil }
-func (f *fakeMsg) Headers() nats.Header               { return nil }
-func (f *fakeMsg) Subject() string                    { return "test" }
-func (f *fakeMsg) Reply() string                      { return "" }
-func (f *fakeMsg) Ack() error                         { f.acked = true; return nil }
-func (f *fakeMsg) DoubleAck(context.Context) error    { f.acked = true; return nil }
-func (f *fakeMsg) Nak() error                         { f.naked = true; return nil }
-func (f *fakeMsg) NakWithDelay(d time.Duration) error { f.naked = true; f.nakDelay = d; return nil }
-func (f *fakeMsg) InProgress() error                  { return nil }
-func (f *fakeMsg) Term() error                        { return nil }
-func (f *fakeMsg) TermWithReason(string) error        { return nil }
+func (f *fakeMsg) DeadLetter(context.Context, string) error { return nil }
 
 // newTimeoutTestLoop 构造 handle 超时测试消息循环
 func newTimeoutTestLoop(handleTimeout time.Duration,
@@ -64,7 +55,7 @@ func TestHandleMessage_HandleTimeout(t *testing.T) {
 	assert.WithinDuration(t, time.Now().Add(time.Hour), gotDeadline, time.Minute)
 }
 
-// TestHandleMessage_HandleTimeoutExpires dispatch 挂死：超时按时截断 → RETRY 重投（吃 MaxDeliver 预算）
+// TestHandleMessage_HandleTimeoutExpires 处理超时后进入延迟重试。
 func TestHandleMessage_HandleTimeoutExpires(t *testing.T) {
 	l := newTimeoutTestLoop(20*time.Millisecond, func(ctx context.Context, _ *postv1.PostMessage, _ string) (bool, error) {
 		<-ctx.Done() // 模拟处理挂死
@@ -91,8 +82,7 @@ func TestHandleMessage_NoHandleTimeout(t *testing.T) {
 	assert.False(t, hasDeadline, "handleTimeout<=0 不应注入 deadline")
 }
 
-// TestHandleMessage_PanicNak panic 兜底：panic 也是失败，须显式 Nak 走统一退避序列。
-// 历史实现只记日志不 Nak，消息只能靠 AckWait（30s）到期重投——节奏与退避序列不一致。
+// TestHandleMessage_PanicNak panic 后走同一退避序列。
 func TestHandleMessage_PanicNak(t *testing.T) {
 	l := newTimeoutTestLoop(0, func(context.Context, *postv1.PostMessage, string) (bool, error) {
 		panic("boom")
@@ -101,7 +91,7 @@ func TestHandleMessage_PanicNak(t *testing.T) {
 	msg := &fakeMsg{delivered: 2}
 	l.HandleMessage(msg)
 
-	assert.True(t, msg.naked, "panic 后应显式 Nak（否则只能等 AckWait 30s 重投）")
+	assert.True(t, msg.naked, "panic 后应进入延迟重试")
 	assert.False(t, msg.acked)
 	assert.Equal(t, 2*time.Second, msg.nakDelay, "按投递序号走退避序列（首投 1s、第 2 投 2s…）")
 }

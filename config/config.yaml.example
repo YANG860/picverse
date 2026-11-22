@@ -2,7 +2,7 @@
 # 复制为 config/config.yaml 后填入真实值；config.yaml 含凭据，请勿提交到版本库
 # 配置说明见 doc/config/config.md
 # 部署主机：<YOUR_SERVER_HOST>
-# 认证信息已按测试环境填写（docker 容器：rednote-pg / rednote-nats / rednote-minio）
+# 认证信息已按测试环境填写（docker 容器：rednote-mysql / rednote-rabbitmq / rednote-minio）
 # 注意：真实凭据勿提交到公开仓库；生产环境改用环境变量/密钥管理注入
 
 snowflake:
@@ -10,9 +10,9 @@ snowflake:
   id: 1
 
 database:
-  pg:
-    # PostgreSQL 连接串（容器 rednote-pg，库 prod）
-    url: "postgres://<PG_USER>:<PG_PASSWORD>@<PG_HOST>:5432/<PG_DB>?sslmode=disable"
+  mysql:
+    # MySQL 8 DSN（go-sql-driver 格式；容器 rednote-mysql，库 prod）
+    url: "<MYSQL_USER>:<MYSQL_PASSWORD>@tcp(<MYSQL_HOST>:3306)/<MYSQL_DB>?charset=utf8mb4&parseTime=true&loc=Local"
 
 server:
   # 各服务监听地址（多进程共用同一配置文件，各服务取自己的条目）
@@ -56,8 +56,9 @@ s3:
   public_endpoint: "media.<YOUR_DOMAIN>"
   public_use_ssl: true
 
-jetstream:
-  url: "postgres://<PG_USER>:<PG_PASSWORD>@<PG_HOST>:5432/<PG_DB>?sslmode=disable"
+rabbitmq:
+  # 用户名/密码中的 URL 保留字符需要百分号编码；%2F 表示默认 vhost /
+  url: "amqp://<RABBITMQ_USER>:<RABBITMQ_PASSWORD>@<RABBITMQ_HOST>:5672/%2F"
 
 redis:
   addr: "<REDIS_HOST>:6379"
@@ -67,7 +68,7 @@ redis:
 
 meili:
   # Meilisearch 搜索引擎（搜推服务的索引同步与查询）
-  url: "postgres://<PG_USER>:<PG_PASSWORD>@<PG_HOST>:5432/<PG_DB>?sslmode=disable"
+  url: "http://<MEILI_HOST>:7700"
   api_key: "<REPLACE_ME>"  # 容器 rednote-meili（MEILI_MASTER_KEY）
 
 cms:
@@ -99,7 +100,7 @@ post:
 bigv:
   # 发帖侧分流判定（doc/internal/discover/discover.md）
   promote_followers: 5000  # 晋升线：粉丝数 ≥ 该值写发件箱缓存走 pull，否则扇出收件箱
-  mark_ttl: 168h          # 大V标识 TTL（防抖动保持窗，7 天）：晋升后至少该时长维持大V供给，抖动不切换；跌破线后自然过期回归扇出
+  mark_ttl: 168h          # 大V标识 TTL（7 天）：跌破线但标识仍在时新帖双写，不续标识 TTL；过期后只扇出
 
 fanout:
   # 收件箱（fanout_timelines）保留期清理，维护表大小（doc/internal/discover/discover.md）
@@ -141,20 +142,16 @@ poller:
   batch_size: 100
   max_retry: 5
   publish_timeout: 10s
-  # LISTEN/NOTIFY 唤醒通路（默认启用）：out_box_entries 插入即触发 pg_notify 叫醒 poller，
-  # 发布时延从平均 interval/2 (~250ms) 压到毫秒级；ticker 仍保留作兜底（丢通知/断连/延迟消息到期）
-  # 置 true 可回退纯轮询（kill-switch，语义不变）
-  wake_disabled: false
 
 consumer:
-  handle_timeout: 30s # 单条消息处理超时（防挂死阻塞消息循环），超时 Nak 重投
+  handle_timeout: 30s # 单条消息处理超时，瞬时错误按组延迟重试
   media:
     name: "media_consumer"
     max_retry: 5
     working_dir: "./tmp/media_work"
   post:
     name: "post_consumer"
-    # 投递上限须覆盖媒体就绪时延：NakWithDelay 逐条退避 1s/2s/3s/5s…，8 次投递≈ 26s 窗口 > 媒体 UPLOADING→ACTIVE
+    # 投递上限须覆盖媒体就绪时延：逐条退避 1s/2s/3s/5s…，8 次投递≈ 26s 窗口 > 媒体 UPLOADING→ACTIVE
     # 实测 ~16s（发布后审计碰媒体在途）。窗口耗尽会回退 DRAFT（不会丢消息），但不应因窗口偏短误伤正常发布
     max_retry: 8
     working_dir: "./tmp/post_work"

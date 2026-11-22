@@ -1,6 +1,6 @@
 // Package testmq 提供 mq.MQClient 的本地内存模拟，用于单元测试注入：
 //   - Send/SendTX 记录消息供断言（SendTX 不写 outbox 表；outbox 事务语义由真实现 + testdb 集成测试覆盖）
-//   - GetStream 不做本地模拟，误用直接 panic 以暴露问题
+//   - Subscribe 不做本地模拟，误用直接 panic 以暴露问题
 //   - Close 空实现
 package testmq
 
@@ -10,7 +10,6 @@ import (
 
 	"rednote/packages/mq"
 
-	"github.com/nats-io/nats.go/jetstream"
 	"gorm.io/gorm"
 )
 
@@ -38,9 +37,9 @@ func (c *Client) SendTX(_ context.Context, msg *mq.MQMessage, _ *gorm.DB) error 
 	return c.record(msg)
 }
 
-// GetStream 消费面不在本地模拟范围，误用直接 panic 以暴露问题
-func (c *Client) GetStream() jetstream.JetStream {
-	panic("testmq: GetStream 未实现（消费面不做本地模拟）")
+// Subscribe 消费面不在本地模拟范围，误用直接 panic 以暴露问题。
+func (c *Client) Subscribe(context.Context, string, func(mq.Delivery) error) (<-chan struct{}, error) {
+	panic("testmq: Subscribe 未实现（消费面不做本地模拟）")
 }
 
 // Close 空实现：内存模拟无资源可释放

@@ -71,7 +71,7 @@ proto 枚举取值（注意取值非连续）：
 窗口耗尽（`max_retry` 次投递）仍未到 → 判上传失败（`UPLOADING → FAILED`）。仅 `UPLOADING` 可推进（守卫防重复处理）。
 
 变体处理阶段（`PROCESSING`）失败同样有耗尽兜底：投递次数用尽后置 `FAILED` 并 ACK，
-而不是让消息被 JetStream 静默丢弃（那会让资产永久停在 `PROCESSING`）。
+而不是只把消息送到死信队列，留下卡在 `PROCESSING` 的资产。
 前端提示“上传完成”：直传完成后轮询 `GetMediaAsset`（间隔 1~2s），状态离开 `UPLOADING`（进 `AUDITING`）即已确认。
 
 ### 引用计数
@@ -126,6 +126,6 @@ UploadMedia ──▶ upload_media ──▶ 校验原图 + 落库
 ## 依赖
 
 - `MediaRepository` — 数据访问，支持 `WithTX`
-- `mq.JetStreamClient` — 发送事务性消息（`SendTX`）/ 尽力而为消息（`Send`）
+- `mq.MQClient` — 发送事务性消息（`SendTX`）/ 尽力而为消息（`Send`）
 - `oss.S3Repo` — 预签名 URL、下载、上传、删除对象
 - 相关消息处理见 [consumer](../consumer/consumer.md)、发件箱见 [common](../common/common.md)

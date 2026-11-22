@@ -37,7 +37,7 @@
 `CreateUser` / `UpdateUserAvatar` 拒绝无头像请求（`InvalidAvatar`）；`ToBrief` 对 nil 头像做防御。metadata 可选：未提供/空串 ≡ `{}`，仅非法 JSON 拒绝（`InvalidArgument`）。
 
 ### UpdateUserProfile 部分更新
-可空字段（`google.protobuf.StringValue` / `JsonStr`）指示更新范围，nil 字段不修改。单事务内逐字段更新；PG 中存在的行即使值不变 UPDATE 也计 1 行，故任一更新 0 行即视为用户不存在，整体回滚返回 `NotFound`。空请求（无任何字段）→ `InvalidArgument`。
+可空字段（`google.protobuf.StringValue` / `JsonStr`）指示更新范围，nil 字段不修改。单事务内逐字段更新；任一更新 0 行即视为用户不存在，整体回滚返回 `NotFound`。空请求（无任何字段）→ `InvalidArgument`。
 
 ### UpdateUserAvatar 与旧资产
 `old_asset_id` = 被替换头像所属媒体资产 ID，BFF 据此对旧资产减引用计数；user 服务只负责读旧值返回，不直接操作 media。

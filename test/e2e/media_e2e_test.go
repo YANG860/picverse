@@ -1,6 +1,6 @@
 // media 服务黑盒端到端测试：UploadMedia → 预签名直传 MinIO → 异步处理 → 查询变体 → 分页 → 封禁。
 //
-// 前置条件：media/consumer/poller 三个服务已部署，NATS/MinIO/PostgreSQL 可用。
+// 前置条件：media/consumer/poller 三个服务已部署，RabbitMQ/MinIO/数据库 可用。
 // 运行：
 //
 //	go test ./test/e2e/... -count=1          # 默认 http://localhost:8080

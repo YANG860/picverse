@@ -188,7 +188,7 @@ func (c *MediaConsumer) waitObject(ctx context.Context, key string) (bool, error
 }
 
 // processFail 处理链失败出口：窗口内退避重投；耗尽判失败（在途→FAILED + ACK）。
-// 必须有耗尽兜底：JetStream 无死信，MaxDeliver 耗尽消息被静默丢弃，资产会永久卡在途态。
+// 最后一次处理要标记媒体失败，不能仅把消息交给死信队列而让资产卡在途态。
 func (c *MediaConsumer) processFail(ctx context.Context, assetID int64, cause error) (bool, error) {
 	if DeliveredFrom(ctx) < uint64(c.maxRetry) {
 		return RETRY, cause

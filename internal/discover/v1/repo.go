@@ -36,8 +36,8 @@ type FanoutRepo interface {
 }
 
 // fanoutRepo FanoutRepo 的实现（gorm gen 查询见 gen/query；
-// CleanupExpired 的 ctid 批删为唯一保留的原生 SQL：ctid 是 pg 系统列不在 gen 模型，
-// 且 DELETE 无 LIMIT，ctid 子查询批删是防长锁的刻意优化）
+// CleanupExpired 的 ctid 批删为唯一保留的原生 SQL：ctid 是数据库系统列、不在 gen 模型，
+// 子查询分批删除是防长锁的刻意优化）
 type fanoutRepo struct {
 	db *gorm.DB
 	q  *query.Query

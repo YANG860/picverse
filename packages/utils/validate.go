@@ -151,7 +151,7 @@ func ValidateMedia(media *mediav1.MediaFile) bool {
 	return media != nil && len(media.ObjKey) > 0
 }
 
-// 昵称/简介长度上限（rune 计数，与 PostgreSQL VARCHAR(n) 的字符语义一致），
+// 昵称/简介长度上限（rune 计数，与 VARCHAR(n) 的字符语义一致，MySQL utf8mb4 下 n 亦按字符计），
 // 与 user_profiles 表列宽 VARCHAR(64)/VARCHAR(512) 对齐，避免落库时被截断/报错
 const (
 	NameMaxLen = 64

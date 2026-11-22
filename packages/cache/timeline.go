@@ -28,9 +28,8 @@ type TimelineEntry struct {
 // key 存在性兼作 pull 分流判据（有缓存 → pull，无缓存 → 收件箱，见 Window）。
 // 不做删帖失效（已删帖由下游过滤，与收件箱同口径）；术语注意：勿与消息发件箱 out_box_entries 混淆。
 type AuthorTimelineCache interface {
-	// Append 发布追加：写入 + 时间截尾（承诺窗口外 member 移除）+ 保险丝 + 刷 TTL
-	// （发布链路同步调用，O(log N)）；写失败时发布链路降级 fallback 扇出收件箱
-	// （宁重不漏，不允许无供给线）
+	// Append 发布追加：写入 + 时间截尾（承诺窗口外 member 移除）+ 保险丝 + 刷 TTL。
+	// 写失败返回错误，由调用方按发布分流策略处理。
 	Append(ctx context.Context, authorID, postID, createdAt int64) error
 	// BulkAppend 批量追加（晋升回填专用）：单次 ZADD 原子写入全量成员——
 	// 杜绝部分写入造洞（回填重投可安全重触发，key 未建 ⇔ 回填未落地）；
@@ -125,8 +124,7 @@ func (a *AuthorTimelineCacheImpl) entryTTL() time.Duration {
 	return JitterTTL(a.ttl, defaults.CacheTTLJitter)
 }
 
-// Append 发布追加：写入 + 时间截尾（承诺窗口外移除）+ 保险丝 + 刷新 TTL
-// （发布链路同步调用，O(log N)）；写失败时发布链路降级 fallback 扇出收件箱
+// Append 发布追加：写入 + 时间截尾（承诺窗口外移除）+ 保险丝 + 刷新 TTL。
 func (a *AuthorTimelineCacheImpl) Append(ctx context.Context, authorID, postID, createdAt int64) error {
 	return a.BulkAppend(ctx, authorID, []TimelineEntry{{PostID: postID, CreatedAt: createdAt}})
 }

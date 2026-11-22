@@ -32,7 +32,7 @@ type UserProfile struct {
 	Status userv1.UserStatus `gorm:"type:integer;not null;default:0;comment:用户状态" json:"status"`
 
 	// 元数据
-	MetaData datatypes.JSONMap `gorm:"type:jsonb;not null;default:'{}';comment:元数据" json:"meta_data"`
+	MetaData datatypes.JSONMap `gorm:"type:json;not null;default:'{}';comment:元数据" json:"meta_data"`
 }
 
 // TableName 指定表名

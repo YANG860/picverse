@@ -6,13 +6,13 @@
 
 ```yaml
 snowflake:   # 雪花节点
-database:    # PostgreSQL
+database:    # MySQL 8
 cache:       # 实体/计数/时间线缓存（Redis/Noop）
 logger:      # 日志
 s3:          # MinIO / S3
 jwt:         # JWT 签发
 redis:       # Redis
-jetstream:   # NATS JetStream
+rabbitmq:    # RabbitMQ
 poller:      # Outbox Poller
 consumer:    # 消费者
 server:      # 各服务监听地址
@@ -35,7 +35,7 @@ recommend:   # 推荐流（seen 去重/打散/探索位）
 ### database — 数据库
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `database.pg.url` | string | PostgreSQL 连接串，如 `postgres://user:pass@host:5432/db?sslmode=disable` |
+| `database.mysql.url` | string | MySQL 8 DSN（go-sql-driver 格式），如 `user:pass@tcp(host:3306)/db?charset=utf8mb4&parseTime=true&loc=Local` |
 
 ### server — 各服务监听地址
 
@@ -98,10 +98,10 @@ recommend:   # 推荐流（seen 去重/打散/探索位）
 | `url` | string | 服务地址，如 `http://127.0.0.1:7700` |
 | `api_key` | string | API 密钥（MEILI_MASTER_KEY），必填，至少 16 字符；启动时连通性校验，失败 fail-fast |
 
-### jetstream — 消息队列
+### rabbitmq — 消息队列
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `url` | string | NATS 连接串，如 `nats://host:4222` |
+| `url` | string | AMQP 连接串，如 `amqp://user:pass@host:5672/%2F`；`%2F` 表示默认 vhost `/`。用户名和密码中的 URL 保留字符需百分号编码。 |
 
 ### poller — Outbox Poller
 | 键 | 类型 | 说明 |
@@ -115,11 +115,11 @@ recommend:   # 推荐流（seen 去重/打散/探索位）
 ### consumer — 消费者
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `consumer.media.name` | string | JetStream durable consumer 名称 |
-| `consumer.media.max_retry` | int | 消息最大投递次数（MaxDeliver） |
+| `consumer.media.name` | string | 媒体消费组的 RabbitMQ 队列名；所有消费组名称须互异 |
+| `consumer.media.max_retry` | int | 应用投递次数上限（含首次） |
 | `consumer.media.working_dir` | string | 图片处理工作目录（不存在时自动创建） |
-| `consumer.post.name` / `max_retry` / `working_dir` | — | post 消费者（同构）。`max_retry` 默认 **8**：投递窗口（`BackOff` 1/2/3/5s 循环 × 8 ≈ 26s）须覆盖媒体 `UPLOADING→ACTIVE` 实测 ~16s 的就绪时延，否则正常发布会因窗口偏短被误判回退 |
-| `consumer.discover.name` / `max_retry` | — | 搜推消费者（索引同步/扇出，跑在 cmd/discover 进程内，无工作目录） |
+| `consumer.post.name` / `max_retry` / `working_dir` | — | post 消费者（同构）。`max_retry` 默认 **8**：投递窗口（1/2/3/5s 退避，超出沿用 5s，8 次投递共等待约 26s）须覆盖媒体 `UPLOADING→ACTIVE` 实测 ~16s 的就绪时延，否则正常发布会因窗口偏短被误判回退 |
+| `consumer.discover.index` / `consumer.discover.fanout` | — | `cmd/discover` 中的独立消费组，各有 `name` / `max_retry` |
 
 > `config.yaml` 中 `consumer.media.worker_pool_size` 与当前结构体无对应字段，属预留/失效项。
 
@@ -147,8 +147,8 @@ recommend:   # 推荐流（seen 去重/打散/探索位）
 
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `promote_followers` | int | 大V晋升线（粉丝数 ≥ 该值写发件箱缓存走 pull，否则扇出收件箱），`0` 使用默认（5000） |
-| `mark_ttl` | duration | 大V标识 TTL（防抖动保持窗）：晋升后至少该时长维持大V供给路径，粉丝数抖动不切换供给线（发帖缓存连续）；跌破线后标识自然过期回归扇出，`0` 使用默认（7d） |
+| `promote_followers` | int | 大V晋升线：粉丝数 ≥ 该值写发件箱缓存；低于该值扇出收件箱，若大V标识仍在则当前帖同时写缓存；`0` 使用默认（5000） |
+| `mark_ttl` | duration | 大V标识 TTL：达线发帖时刷新；跌破线但标识仍在时，新帖双写、不续标识 TTL；标识过期后只扇出收件箱；`0` 使用默认（7d） |
 
 ### fanout — 收件箱保留期清理
 

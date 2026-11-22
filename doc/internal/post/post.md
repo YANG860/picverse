@@ -56,7 +56,7 @@
 `UpdateDraft` 只更新文本字段：可空字段（`StringValue` / `JsonStr`）指示更新范围，nil 不修改；metadata 空值 ≡ `{}`，仅非法 JSON 拒绝（`InvalidArgument`）；空请求（无任何字段）→ `InvalidArgument`。媒体更新独立于 `UpdateDraftMedias`。
 
 ### 更新并发控制与错误
-草稿更新走单事务（`Repo.Transaction`）：先 `SELECT ... FOR UPDATE` 原子断言"存在且仍为 DRAFT"并持有 `posts` 行锁（避免与 `PublishDraft`/`DeletePost` 的并发状态流转竞态），再校验 uid==作者、逐字段更新、同事务回读完整帖子。注意聚合查询不能携带 `FOR UPDATE`（PG `SQLSTATE 0A000`），加锁须用非聚合查询。
+草稿更新走单事务（`Repo.Transaction`）：先 `SELECT ... FOR UPDATE` 原子断言"存在且仍为 DRAFT"并持有 `posts` 行锁（避免与 `PublishDraft`/`DeletePost` 的并发状态流转竞态），再校验 uid==作者、逐字段更新、同事务回读完整帖子。注意聚合查询不能携带 `FOR UPDATE`，加锁须用非聚合查询。
 
 更新失败的错误码**三态区分**（与实现一致）：不存在 → `NotFound`（1002）；非作者 → `Forbidden`（1005）；非草稿/已流转（含已软删）→ `NotEditable`（1304，内部不细分具体状态）。
 
@@ -66,7 +66,7 @@
 媒体文件的**存在性/归属校验与资产引用计数统一由 BFF 维护**：两个写入口（`CreateDraft`/`UpdateDraftMedias`）只存关联，不做归属校验（`utils.ValidateMedia` 仅基础格式校验）。
 
 ### 发布链路
-`PublishDraft` 校验 uid==作者后，事务内清除发布失败提示（`metadata.audit`，见下）并 `SetPostStatus(DRAFT→AUDITING)`，经 outbox 写 `AuditPost` 消息（见 [common.md](../common/common.md)），poller 投递 JetStream；consumer 审核通过后 `AUDITING→PUBLISHED` 并发发布消息（`internal/consumer/post_consumer.go`）。
+`PublishDraft` 校验 uid==作者后，事务内清除发布失败提示（`metadata.audit`，见下）并 `SetPostStatus(DRAFT→AUDITING)`，经 outbox 写 `AuditPost` 消息（见 [common.md](../common/common.md)），poller 投递到 RabbitMQ；consumer 审核通过后 `AUDITING→PUBLISHED` 并发发布消息（`internal/consumer/post_consumer.go`）。
 
 **文本审核已接入腾讯云内容安全**（[packages/cms](../../packages/cms/cms.md)，TMS）：consumer `handleAuditPost` 对 `title+full_text` 一次送审；`Suggestion=Block/Review`（无复审后台，Review 从严拒绝）→ 回退 `DRAFT` + 写 `metadata.audit` 失败提示；审核服务不可用 → 窗口内 `RETRY` 重投、耗尽回退 `DRAFT`（reason=`audit_unavailable`），**绝不静默放行未审内容**。回退前已校验帖内媒体资产全部 `ACTIVE`（在途 `RETRY` 重投等就绪；终态/残缺回退 `DRAFT`，reason=`media_unavailable`，**图片审核拒绝（资产 `BANNED`）细分 reason=`media_banned`**）。
 

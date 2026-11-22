@@ -97,9 +97,9 @@ var Middlewares = wire.NewSet(
 	wire.Bind(new(cache.AuthorTimelineCache), new(*cache.AuthorTimelineCacheImpl)),
 	cache.NewHotPoolCache,
 	cache.NewSeenCache,
-	db.NewPG,
-	mq.NewJetStreamClient,
-	wire.Bind(new(mq.MQClient), new(*mq.JetStreamClient)),
+	db.NewMySQL,
+	mq.NewRabbitMQClient,
+	wire.Bind(new(mq.MQClient), new(*mq.RabbitMQClient)),
 	logger.NewLoggerFactory,
 	wire.Bind(new(logger.LoggerFactory), new(*logger.LoggerFactoryImpl)),
 

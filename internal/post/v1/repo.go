@@ -49,7 +49,7 @@ type PostRepository interface {
 	UpdateDraftMetaData(ctx context.Context, postID int64, metaData datatypes.JSONMap) (gen.ResultInfo, error)
 
 	// ==================== 帖子统计 ====================
-	// 逐字段更新统计列（仅更新传入的列）；WHERE 仅按 id 匹配（PG 匹配行即计数，值不变也算命中），
+	// 逐字段更新统计列（仅更新传入的列）；WHERE 仅按 id 匹配（依赖 UPDATE 匹配行计数：值不变也算命中），
 	// RowsAffected 为 0 即帖子不存在，NotFound 由上层判定
 	// UpdatePostLikeCount 更新点赞数
 	UpdatePostLikeCount(ctx context.Context, postID int64, count int64) (gen.ResultInfo, error)
@@ -126,7 +126,7 @@ type PostRepository interface {
 	// GetComment 按 ID 获取评论（任意状态）；ok 为 false 表示不存在
 	GetComment(ctx context.Context, commentID int64) (bool, *models.PostComment, error)
 	// LockCommentForUpdate 对评论行加行锁并回读（发回复/删楼串行化用）；ok 为 false 表示不存在。
-	// 注意：聚合查询不能携带 FOR UPDATE（PG SQLSTATE 0A000），必须用非聚合查询锁行
+	// 注意：聚合查询不能携带 FOR UPDATE，必须用非聚合查询锁行
 	LockCommentForUpdate(ctx context.Context, commentID int64) (bool, *models.PostComment, error)
 	// SetCommentDeleted 软删单条评论（条件更新，仅 NORMAL 生效）；RowsAffected=0 即已删或不存在（幂等锚点）
 	SetCommentDeleted(ctx context.Context, commentID int64) (gen.ResultInfo, error)
@@ -261,7 +261,7 @@ func (r *PostRepoImpl) ClearDraftAuditInfo(ctx context.Context, postID int64) (g
 
 // LockDraftForUpdate 对草稿行加行锁（SELECT ... FOR UPDATE）并原子校验“存在且仍为 DRAFT”；
 // ok 为 false 表示帖子不存在或已非 DRAFT。
-// 注意：聚合查询不能携带 FOR UPDATE（PG 报 SQLSTATE 0A000），必须用非聚合查询锁行后按结果判定
+// 注意：聚合查询不能携带 FOR UPDATE，必须用非聚合查询锁行后按结果判定
 func (r *PostRepoImpl) LockDraftForUpdate(ctx context.Context, postID int64) (bool, error) {
 	rows, err := r.q.PostDetail.WithContext(ctx).
 		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -486,7 +486,7 @@ func (r *PostRepoImpl) SetPostBanned(ctx context.Context, postID int64) (gen.Res
 
 // SetPostDeleted 删除帖子，标记删除；
 // WHERE 带 status != DELETED 条件，已删除帖子不被修改（RowsAffected 为 0），
-// 上层据此跳过重复投递 DeletePost 消息（PG 计匹配行，无守卫时值不变也计 1）
+// 上层据此跳过重复投递 DeletePost 消息（依赖 UPDATE 匹配行计数：无守卫时值不变也计 1）
 func (r *PostRepoImpl) SetPostDeleted(ctx context.Context, postID int64) (gen.ResultInfo, error) {
 	return r.q.PostDetail.WithContext(ctx).
 		Where(
@@ -625,7 +625,7 @@ func (r *PostRepoImpl) CountFavouritesByUser(ctx context.Context, userID int64) 
 		Count()
 }
 
-// IncPostLikeCount 点赞数 +1（条件增量；PG 匹配行即计数，RowsAffected=0 即帖子不存在）
+// IncPostLikeCount 点赞数 +1（条件增量；依赖 UPDATE 匹配行计数，RowsAffected=0 即帖子不存在）
 func (r *PostRepoImpl) IncPostLikeCount(ctx context.Context, postID int64) (gen.ResultInfo, error) {
 	return r.q.PostDetail.WithContext(ctx).
 		Where(r.q.PostDetail.ID.Eq(postID)).

@@ -6,7 +6,7 @@
 //   - discover 服务（:8085）：信息流读 RPC
 //   - consumer 进程：消费 post outbox（扇出收件箱/发件箱缓存 + 发帖钩子入热池）——
 //     非 RPC 进程，不可达无法探测，扇出未完成时表现为轮询超时（排查方向见超时提示）
-//   - 依赖：PostgreSQL / Redis / NATS JetStream（consumer 与 discover 共用）
+//   - 依赖：数据库 / Redis / RabbitMQ（consumer 与 discover 共用）
 //
 // 运行：
 //

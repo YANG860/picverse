@@ -19,15 +19,9 @@
 
 - **面客契约**：`bff.v1.GetFollowingFeedRequest{cursor}` → BFF 拉全量关注列表（封顶）→ 调 discover。
 
-### 推拉分流（判据 = 缓存存在性）
+### 推拉分流
 
-无大V状态表、无宽限期、无滞回——判据只有两个，均无状态：
-
-| 环节 | 判据 | 动作 |
-|---|---|---|
-| 写侧（发帖） | `followers >= bigv.promote_followers`（5000）或大V标识在（防抖动保持期） | 大V → 写发件箱缓存；普通 → 扇出收件箱 |
-| 读侧（归并） | 发件箱缓存 key 存在（`Window` miss 分流） | 有缓存 → pull；无缓存 → 收件箱 |
-| 降级（跌破线） | 无动作 | 大V标识（`bigv.mark_ttl`，7d）期内仍写缓存保连续；标识过期后回归纯收件箱，缓存随 TTL（30d）自然消亡 |
+写侧按粉丝数和大V标识分流；读侧始终读收件箱，再根据发件箱缓存 key 是否存在合并 pull 候选，不查大V标识。
 
 ### 防抖动（大V标识）
 
@@ -36,23 +30,22 @@
 
 1. 发帖查粉丝数（GetUserProfile）；
 2. `followers >= 晋升线`：设标识 + 刷新 TTL（`bigv.mark_ttl`）→ 写发件箱缓存；
-3. `followers < 晋升线` 但标识在：仍写发件箱缓存（不刷新 TTL，窗口自然过期）；
-4. `followers < 线` 且无标识：扇出收件箱。
+3. `followers < 晋升线` 但标识在：当前帖同时写发件箱缓存和粉丝收件箱，不刷新大V标识 TTL；
+4. `followers < 线` 且无标识：当前帖仅扇出收件箱。
 
-成为大V后至少 `mark_ttl` 天内供给路径稳定；跌破线后标识自然过期回归扇出。
+双写不补发旧帖。标识过期不删除发件箱，旧缓存仍可参与读侧归并，直至缓存自然过期。
 标识读写失败 → RETRY 重投（瞬时错误，不静默降级）。
 
-### 供给线覆盖（承诺窗口 30d 内零漏）
+### 供给线覆盖（保留窗口 30 天）
 
 承诺窗口 = `fanout.retention`（30d）；窗口外（30d 前）统一消失（收件箱清理 / 缓存截尾 + TTL，两边同语义）。
 
 | 状态 | 帖子去向 | 供给线 |
 |---|---|---|
 | 普通作者 / 晋升前 | fanout | 收件箱（30d） |
-| 大V期 | 只写缓存 | pull（缓存 = 30d 窗口全量，无条数截断） |
-| 刚降级（key 未清） | 新帖 fanout、旧帖在缓存 | 双路（归并去重兜重） |
-| 降级 key 过期后 | 新帖 fanout | 收件箱 |
-| 粉丝数抖动（单阈值无滞回） | 随机走一路 | 各有一条供给线（双写由去重兜底） |
+| 粉丝达到晋升线 | 只写缓存（追加失败则重投，不扇出） | pull |
+| 跌破晋升线但标识仍在 | 新帖双写，不补发旧帖 | 双路，按 `post_id` 去重 |
+| 跌破晋升线且标识已过期 | 新帖仅扇出，旧缓存不主动清理 | 收件箱供给新帖；旧缓存存在时仍参与归并 |
 
 - **对齐约束**：`cache.timeline_ttl`（30d）= `fanout.retention`（30d），改一个须对齐另一个。
   两者同源使"缓存 key 存在 ⇔ 该作者有承诺窗口内的帖子"等价（key 消亡时刻 = 作者最后帖子出窗时刻）。
@@ -64,7 +57,7 @@
 
 ```
 GetFollowingFeed(uid, following_ids, cursor)
-├─ 路A 收件箱：FanoutRepo.ReadInbox(uid, cursor, limit)        ← 普通作者供给（DB 即源）
+├─ 路A 收件箱：FanoutRepo.ReadInbox(uid, cursor, limit)        ← 普通作者、保持期双写供给
 └─ 路B pull：foreach author ∈ following_ids:
        AuthorTimelineCache.Window(author, cursor, limit)
          miss=true   → 跳过（普通作者/超窗不活跃，收件箱路供给或不在承诺范围）
@@ -102,13 +95,14 @@ proto：游标为空即到底（末页可带数据））。删帖行不剔除（
 
 ```
 PublishPost 消息 → 取帖（PUBLISHED 校验）→ GetUserProfile 取粉丝数
-  → supplyViaCache 判定（防抖动三分支）
-      → 是：[晋升回填：缓存 key 缺失时补承诺窗口历史，见下节] → AuthorTimelineCache.Append
-      → 否：GetFollowers 全量分页 → FanoutRepo.WriteInbox（幂等 ON CONFLICT）
+  → 达到晋升线：设/刷标识 → 写发件箱（追加失败则重投，不扇出）
+  → 跌破线但标识在：写发件箱 + 扇出当前帖
+  → 跌破线且无标识：仅扇出当前帖
 ```
 
-- **Append 失败 fallback 扇出**：读侧 miss=收件箱路，帖子必须有收件箱供给线，缓存故障时
-  降级全量扇出（写放大仅故障模式），降级自身失败则 RETRY 重投。
+- 写发件箱前保留已有的缓存缺失回填逻辑（见下节）；扇出仍通过 `GetFollowers` 全量分页后写 `FanoutRepo.WriteInbox`。
+- 达到晋升线时，追加缓存失败按消费组预算重投，耗尽后进死信队列；不拉粉丝列表，不写收件箱。若写入始终未成功，帖子可能暂不出现在关注流。
+- 保持期追加缓存失败时，仍执行原定的收件箱写入；收件箱写入失败则 RETRY 重投。
 - **不设扇出安全阀**：判定与拉粉丝是秒级窗口，粉丝差异个位数，以判定为准照常扇出。
 - 幂等：各写入天然幂等（upsert/ON CONFLICT/ZADD）+ 去重登记（msgID）；
   抖动/降级边界的双写由归并 `post_id` 去重兜底。
@@ -147,7 +141,7 @@ PublishPost 消息 → 取帖（PUBLISHED 校验）→ GetUserProfile 取粉丝�
 单位口径：发件箱缓存 score = `created_at` = unix 毫秒（与收件箱 `post_created_at` / 归并游标
 一致），时间截尾 cutoff 同为毫秒。
 
-### 收件箱（`fanout_timelines`，sql/009）
+### 收件箱（`fanout_timelines`，sql/mysql/009）
 
 复合主键 `(uid, post_id)`（扇出幂等：ON CONFLICT DO NOTHING），游标列 `(post_created_at, post_id)`
 与 pull 路共享二元组。**不做删帖级联删除**：已删帖行留在收件箱，下游（BFF 回查组装时过滤）兜底，

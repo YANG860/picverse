@@ -56,7 +56,7 @@ func NewAuditInfo(reason string) *AuditInfo {
 	}
 }
 
-// ToMap 序列化为 metadata 存储形态（JSONMap 元素值，jsonb 可直接落库）
+// ToMap 序列化为 metadata 存储形态（JSONMap 元素值，JSON 列可直接落库）
 func (a *AuditInfo) ToMap() map[string]any {
 	m := map[string]any{
 		"reason":  a.Reason,

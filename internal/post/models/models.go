@@ -34,7 +34,7 @@ type PostDetail struct {
 	ViewCount      int64 `gorm:"type:bigint;not null;default:0;comment:浏览数" json:"view_count"`
 
 	// 元数据
-	MetaData datatypes.JSONMap `gorm:"type:jsonb;not null;default:'{}';comment:元数据" json:"meta_data"`
+	MetaData datatypes.JSONMap `gorm:"type:json;not null;default:'{}';comment:元数据" json:"meta_data"`
 
 	// Medias 帖子关联的媒体，foreign key 为 PostMedia.PostID，供 Preload/Joins 加载。
 	// 顺序即展示顺序（按 PostMedia.SortOrder 升序加载），**只读字段**：禁止重排序、

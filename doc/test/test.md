@@ -22,8 +22,8 @@
 | 维度 | 说明 |
 | --- | --- |
 | 类型 | 黑盒端到端：仅通过 ConnectRPC 调用已部署服务，不依赖内部实现；现有用例 `TestMediaServiceE2E`（上传→处理→分页→封禁）、`TestAuthServiceE2E`（注册→登录→换发→登出）、`TestPostServiceE2E`（建草稿→改文本/媒体→发布→可见性→统计→删除/封禁）、`TestUserServiceE2E`、`TestDiscoverFeedE2E`（发帖→扇出→关注流/热榜/推荐见）、`TestBFFFeedE2E`（面客 PostCard + 会话注入 + seen 去重） |
-| 目的 | 验证部署后的真实链路：服务装配、鉴权拦截器、DB / MinIO / NATS 全链路协作 |
-| 依赖 | 已部署的服务进程、真实 PostgreSQL / MinIO / NATS；地址用 `AUTH_E2E_ADDR`、`MEDIA_E2E_ADDR`、`MEDIA_E2E_S3_*`、`POST_E2E_ADDR`、`USER_E2E_ADDR`、`DISCOVER_E2E_ADDR`、`BFF_E2E_ADDR` 配置，服务不可达时自动跳过 |
+| 目的 | 验证部署后的真实链路：服务装配、鉴权拦截器、DB / MinIO / RabbitMQ 全链路协作 |
+| 依赖 | 已部署的服务进程、真实应用数据库 / MinIO / RabbitMQ；地址用 `AUTH_E2E_ADDR`、`MEDIA_E2E_ADDR`、`MEDIA_E2E_S3_*`、`POST_E2E_ADDR`、`USER_E2E_ADDR`、`DISCOVER_E2E_ADDR`、`BFF_E2E_ADDR`、`RABBITMQ_E2E_ADDR` 配置，服务不可达时自动跳过 |
 
 代码：`test/e2e/`。对已部署的服务做黑盒测试，不依赖内部实现，仅通过 ConnectRPC 访问；
 服务不可达时自动跳过，便于本地/CI 按需运行。
@@ -54,7 +54,7 @@
 post e2e 的测试环境部署在测试服务器 `tencent2`（192.0.2.10，ssh 别名见 `~/.ssh/config`）：
 
 ```bash
-# 1. 本地构建 linux 二进制并上传（依赖容器 rednote-pg/nats/minio 已在服务器上运行）
+# 1. 本地构建 linux 二进制并上传（依赖容器 MySQL、RabbitMQ 和 MinIO 已在服务器上运行）
 go build -o /tmp/post-build ./cmd/post
 ssh tencent2 'mkdir -p ~/rednote/config ~/rednote/logs'
 scp /tmp/post-build tencent2:~/rednote/post

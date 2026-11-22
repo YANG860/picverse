@@ -21,7 +21,6 @@ import (
 	"rednote/test/testmq"
 
 	"connectrpc.com/connect"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -503,7 +502,7 @@ func TestHandleAuditPost(t *testing.T) {
 		}}
 		c := newAuditPostConsumer(repo, mqc, mc)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry - 1})
+		ctx := withDelivered(context.Background(), testPostMaxRetry-1)
 		ack, err := c.handleAuditPost(ctx, msg)
 		assert.False(t, ack, "窗口内仍 RETRY")
 		assert.ErrorIs(t, err, errMediaNotReady)
@@ -519,10 +518,10 @@ func TestHandleAuditPost(t *testing.T) {
 		}}
 		c := newAuditPostConsumer(repo, mqc, mc)
 
-		// 第 max_retry 次投递再 RETRY 就会被 JetStream 丢弃（无死信）→ 帖子永久卡 AUDITING
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry})
+		// 第 max_retry 次投递需要收敛业务状态，而不是留在 AUDITING。
+		ctx := withDelivered(context.Background(), testPostMaxRetry)
 		ack, err := c.handleAuditPost(ctx, msg)
-		assert.True(t, ack, "耗尽后不得再 NAK（否则消息被静默丢弃）")
+		assert.True(t, ack, "回退草稿后应确认消息")
 		assert.NoError(t, err, "业务裁决（回退草稿）不是处理失败，不得向消息循环返回 error")
 		assert.Equal(t, int64(9001), repo.setStatusPostID)
 		assert.Equal(t, postv1.PostStatus_POST_STATUS_AUDITING, repo.setStatusFrom)
@@ -737,7 +736,7 @@ func TestHandleAuditPostTextModeration(t *testing.T) {
 		mod := &fakeModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
 		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry - 1})
+		ctx := withDelivered(context.Background(), testPostMaxRetry-1)
 		ack, err := c.handleAuditPost(ctx, msg)
 		assert.False(t, ack, "窗口内 RETRY 等审核服务恢复")
 		assert.Error(t, err)
@@ -751,10 +750,10 @@ func TestHandleAuditPostTextModeration(t *testing.T) {
 		mod := &fakeModerator{modErr: fmt.Errorf("%w: timeout", cms.ErrUnavailable)}
 		c := newAuditPostConsumerWithAuditor(repo, mqc, &fakeAuditMediaClient{}, mod)
 
-		ctx := withDelivered(context.Background(), &jetstream.MsgMetadata{NumDelivered: testPostMaxRetry})
+		ctx := withDelivered(context.Background(), testPostMaxRetry)
 		ack, err := c.handleAuditPost(ctx, msg)
 		require.NoError(t, err, "业务裁决不是处理失败")
-		assert.True(t, ack, "耗尽后不得再 NAK（否则消息被静默丢弃）")
+		assert.True(t, ack, "回退草稿后应确认消息")
 		assert.Equal(t, postv1.PostStatus_POST_STATUS_DRAFT, repo.setStatusTo)
 		require.NotNil(t, repo.updatedMeta)
 		audit, ok := repo.updatedMeta[models.AuditInfoKey].(map[string]any)

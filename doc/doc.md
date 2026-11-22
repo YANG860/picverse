@@ -1,6 +1,6 @@
 # rednote 文档索引
 
-rednote 是一个仿小红书的图片社交论坛后端，基于 Go + ConnectRPC + NATS JetStream + GORM/PostgreSQL + MinIO 构建。
+rednote 是一个仿小红书的图片社交论坛后端，基于 Go + ConnectRPC + RabbitMQ + GORM/MySQL + MinIO 构建。
 
 本目录采用与代码镜像的结构组织文档。阅读顺序建议：`general.md`（全局约定与架构）→ 各模块文档。
 
@@ -31,14 +31,14 @@ rednote 是一个仿小红书的图片社交论坛后端，基于 Go + ConnectRP
 | [internal/common/common.md](internal/common/common.md) | 公共模型与 Outbox（事务性发件箱） |
 | [internal/consumer/consumer.md](internal/consumer/consumer.md) | 消息消费者：MessageLoop 基座 + 媒体处理状态机 / 帖子状态机 / 索引同步 / 关注流扇出 |
 | [internal/discover/discover.md](internal/discover/discover.md) | 搜推服务：关注流（推拉归并）、搜索（Meilisearch）、推拉分流与发件箱缓存 |
-| [internal/poller/poller.md](internal/poller/poller.md) | Outbox Poller：轮询发件箱投递到 JetStream；收件箱保留期清理 |
+| [internal/poller/poller.md](internal/poller/poller.md) | Outbox Poller：轮询发件箱投递到 RabbitMQ；收件箱保留期清理 |
 
 ### packages — 基础组件
 | 文档 | 说明 |
 | --- | --- |
-| [packages/db/db.md](packages/db/db.md) | GORM 连接（PG / SQLite）、日志适配、语义化错误 |
+| [packages/db/db.md](packages/db/db.md) | GORM 连接（MySQL / SQLite）、日志适配、语义化错误 |
 | [packages/rpc/rpc.md](packages/rpc/rpc.md) | 下游 connectrpc 客户端、服务发现传输层（负载均衡 / 故障转移） |
-| [packages/mq/mq.md](packages/mq/mq.md) | NATS JetStream 客户端、事务性消息（Send / SendTX） |
+| [packages/mq/mq.md](packages/mq/mq.md) | RabbitMQ 客户端、事务性消息（Send / SendTX） |
 | [packages/oss/oss.md](packages/oss/oss.md) | S3 / MinIO 对象存储封装、预签名 URL |
 | [packages/jwt/jwt.md](packages/jwt/jwt.md) | JWT 签发 / 校验、Claims、ConnectRPC 拦截器 |
 | [packages/trace/trace.md](packages/trace/trace.md) | 链路追踪（trace_id 透传）与拦截器 |

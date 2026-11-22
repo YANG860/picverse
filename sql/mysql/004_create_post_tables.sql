@@ -1,7 +1,16 @@
 -- ============================================================
--- post 相关表
+-- post 相关表（MySQL 8）
+-- 与 sql/004_create_post_tables.sql（PostgreSQL，集成测试用）语义等价
 -- 生成自 GORM 模型定义（internal/post/models/models.go）
--- 数据库: PostgreSQL
+-- 数据库: MySQL 8
+--
+-- 与 PG 版差异（方言转换，语义不变）：
+--   - JSONB → JSON，默认值 '{}' → (JSON_OBJECT())（MySQL JSON 列默认值必须是表达式）
+--   - TEXT 列默认值 '' → ('')（MySQL TEXT 列默认值必须是表达式）
+--   - 索引全部内联于 CREATE TABLE（MySQL 8 无 CREATE INDEX IF NOT EXISTS）
+--   - PG 版的 "ALTER TABLE posts ADD COLUMN IF NOT EXISTS view_count"（存量库补列）
+--     未移植：MySQL 无 ADD COLUMN IF NOT EXISTS 语法，且 view_count 已含在
+--     下方 CREATE TABLE 内，MySQL 为新建库，无存量补列场景
 -- ============================================================
 
 -- -----------------------------------------------------------
@@ -15,7 +24,7 @@ CREATE TABLE IF NOT EXISTS posts (
 
     author_id        BIGINT       NOT NULL DEFAULT 0,                -- 作者ID(雪花ID)
     title            VARCHAR(256) NOT NULL DEFAULT '',               -- 标题
-    full_text        TEXT         NOT NULL DEFAULT '',               -- 正文
+    full_text        TEXT         NOT NULL DEFAULT (''),             -- 正文
 
     status           INTEGER      NOT NULL DEFAULT 0,                -- 帖子状态(枚举)
 
@@ -24,12 +33,20 @@ CREATE TABLE IF NOT EXISTS posts (
     comment_count    BIGINT       NOT NULL DEFAULT 0,                -- 评论数
     view_count       BIGINT       NOT NULL DEFAULT 0,                -- 浏览数
 
-    meta_data        JSONB        NOT NULL DEFAULT '{}'             -- 元数据
-);
+    meta_data        JSON         NOT NULL DEFAULT (JSON_OBJECT()),  -- 元数据
 
--- 存量库补列（幂等）：CREATE TABLE IF NOT EXISTS 不会修补已存在的表，
--- 老库同步需单独 ALTER；新库执行为无副作用 no-op
-ALTER TABLE posts ADD COLUMN IF NOT EXISTS view_count BIGINT NOT NULL DEFAULT 0;
+    -- 索引 1: 作者帖子游标分页
+    -- 对应 repo.GetPostBriefsByAuthor() / repo.GetPublishedPostBriefsByAuthor()
+    --   WHERE author_id = ? AND created_at < ? [AND status = ?] ORDER BY created_at DESC LIMIT ?
+    -- author_id 等值过滤 + created_at 范围过滤/排序，复合索引覆盖最左前缀
+    KEY idx_posts_author_created (author_id, created_at DESC),
+
+    -- 索引 3: 热池候选窗口扫描（维护任务每周期全量）
+    -- 对应 repo.ListHotCandidates()
+    --   WHERE status = PUBLISHED AND created_at > ? ORDER BY id
+    -- status 区分度低不入索引（行过滤即可），created_at 范围过滤走 B-tree 避免全表扫描
+    KEY idx_posts_created_at (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- -----------------------------------------------------------
 -- 2. post_medias — 帖子与媒体关联表
@@ -56,29 +73,10 @@ CREATE TABLE IF NOT EXISTS post_medias (
     media_format            INTEGER      NOT NULL DEFAULT 0,         -- 媒体格式(枚举)
     media_height            BIGINT       NOT NULL DEFAULT 0,         -- 高度
     media_width             BIGINT       NOT NULL DEFAULT 0,         -- 宽度
-    media_media_meta_data   JSONB        NOT NULL DEFAULT '{}'       -- 元数据
-);
+    media_media_meta_data   JSON         NOT NULL DEFAULT (JSON_OBJECT()), -- 元数据
 
--- ============================================================
--- 索引（查询驱动）
--- ============================================================
-
--- 索引 1: 作者帖子游标分页
--- 对应 repo.GetPostBriefsByAuthor() / repo.GetPublishedPostBriefsByAuthor()
---   WHERE author_id = ? AND created_at < ? [AND status = ?] ORDER BY created_at DESC LIMIT ?
--- author_id 等值过滤 + created_at 范围过滤/排序，复合索引覆盖最左前缀
-CREATE INDEX IF NOT EXISTS idx_posts_author_created
-    ON posts (author_id, created_at DESC);
-
--- 索引 2: 按帖子取媒体 / 删除媒体
--- 对应 repo.GetPostMedias() / DeletePostMedias() / GetPostCover()
---   WHERE post_id = ?
-CREATE INDEX IF NOT EXISTS idx_post_medias_post_id
-    ON post_medias (post_id);
-
--- 索引 3: 热池候选窗口扫描（维护任务每周期全量）
--- 对应 repo.ListHotCandidates()
---   WHERE status = PUBLISHED AND created_at > ? ORDER BY id
--- status 区分度低不入索引（行过滤即可），created_at 范围过滤走 B-tree 避免全表扫描
-CREATE INDEX IF NOT EXISTS idx_posts_created_at
-    ON posts (created_at);
+    -- 索引 2: 按帖子取媒体 / 删除媒体
+    -- 对应 repo.GetPostMedias() / DeletePostMedias() / GetPostCover()
+    --   WHERE post_id = ?
+    KEY idx_post_medias_post_id (post_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

@@ -1,6 +1,6 @@
 // post 服务黑盒端到端测试：CreateDraft → UpdateDraft → UpdateDraftMedias → PublishDraft → 可见性 → 删除/封禁。
 //
-// 前置条件：post / media 服务 + consumer + poller 已部署（依赖 PostgreSQL / NATS JetStream / MinIO）。
+// 前置条件：post / media 服务 + consumer + poller 已部署（依赖 数据库 / RabbitMQ / MinIO）。
 // 发布用例必须用真上传的 ACTIVE 媒体：audit_post 会校验帖内媒体资产 ACTIVE，否则回退 DRAFT。
 // 运行：
 //

@@ -40,13 +40,13 @@ import (
 
 func InitializeConsumer(cfg *config.Config) (*consumer.MediaConsumer, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup2 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	minioClient := oss.NewClient(cfg, loggerFactoryImpl)
-	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup3 := db.NewMySQL(cfg, loggerFactoryImpl)
 	mediaRepoImpl := v1.NewMediaRepo(gormDB)
 	processedMessageRepoImpl := v1_2.NewProcessedMessageRepo(gormDB)
 	imageModerator := cms.NewImageModerator(cfg, loggerFactoryImpl)
-	mediaConsumer := consumer.NewMediaConsumer(jetStreamClient, minioClient, loggerFactoryImpl, cfg, mediaRepoImpl, processedMessageRepoImpl, imageModerator)
+	mediaConsumer := consumer.NewMediaConsumer(rabbitMQClient, minioClient, loggerFactoryImpl, cfg, mediaRepoImpl, processedMessageRepoImpl, imageModerator)
 	return mediaConsumer, func() {
 		cleanup3()
 		cleanup2()
@@ -56,16 +56,16 @@ func InitializeConsumer(cfg *config.Config) (*consumer.MediaConsumer, func()) {
 
 func InitializePostConsumer(cfg *config.Config) (*consumer.PostConsumer, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup2 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
 	mediaServiceClient := rpc.NewMediaClient(staticProvider, cfg)
-	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup3 := db.NewMySQL(cfg, loggerFactoryImpl)
 	postRepoImpl := v1_3.NewPostRepo(gormDB)
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
 	cachedPostRepo := v1_3.NewCachedPostRepo(postRepoImpl, postEntityCacheImpl, cfg, loggerFactoryImpl)
 	textModerator := cms.NewTextModerator(cfg, loggerFactoryImpl)
-	postConsumer := consumer.NewPostConsumer(jetStreamClient, loggerFactoryImpl, cfg, mediaServiceClient, cachedPostRepo, textModerator)
+	postConsumer := consumer.NewPostConsumer(rabbitMQClient, loggerFactoryImpl, cfg, mediaServiceClient, cachedPostRepo, textModerator)
 	return postConsumer, func() {
 		cleanup4()
 		cleanup3()
@@ -76,10 +76,10 @@ func InitializePostConsumer(cfg *config.Config) (*consumer.PostConsumer, func())
 
 func InitializePoller(cfg *config.Config) (*poller.OutBoxPoller, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
-	jetStreamClient, cleanup3 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup3 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	outBoxRepoImpl := v1_2.NewOutBoxRepo(gormDB)
-	outBoxPoller := poller.NewPoller(cfg, gormDB, jetStreamClient, loggerFactoryImpl, outBoxRepoImpl)
+	outBoxPoller := poller.NewPoller(cfg, gormDB, rabbitMQClient, loggerFactoryImpl, outBoxRepoImpl)
 	return outBoxPoller, func() {
 		cleanup3()
 		cleanup2()
@@ -90,7 +90,7 @@ func InitializePoller(cfg *config.Config) (*poller.OutBoxPoller, func()) {
 func InitializeDiscoverServiceHandler(cfg *config.Config) (discoverv1connect.DiscoverServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
 	meiliClient, cleanup2 := meili.NewClient(cfg, loggerFactoryImpl)
-	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup3 := db.NewMySQL(cfg, loggerFactoryImpl)
 	fanoutRepo := v1_4.NewFanoutRepo(gormDB)
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
 	authorTimelineCacheImpl := cache.NewAuthorTimelineCache(cacheCache, cfg, loggerFactoryImpl)
@@ -108,13 +108,13 @@ func InitializeDiscoverServiceHandler(cfg *config.Config) (discoverv1connect.Dis
 
 func InitializeDiscoverIndexConsumer(cfg *config.Config) (*consumer.DiscoverIndexConsumer, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup2 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	meiliClient, cleanup3 := meili.NewClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
 	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
-	gormDB, cleanup4 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup4 := db.NewMySQL(cfg, loggerFactoryImpl)
 	processedMessageRepoImpl := v1_2.NewProcessedMessageRepo(gormDB)
-	discoverIndexConsumer := consumer.NewDiscoverIndexConsumer(jetStreamClient, loggerFactoryImpl, cfg, meiliClient, postServiceClient, processedMessageRepoImpl)
+	discoverIndexConsumer := consumer.NewDiscoverIndexConsumer(rabbitMQClient, loggerFactoryImpl, cfg, meiliClient, postServiceClient, processedMessageRepoImpl)
 	return discoverIndexConsumer, func() {
 		cleanup4()
 		cleanup3()
@@ -125,17 +125,17 @@ func InitializeDiscoverIndexConsumer(cfg *config.Config) (*consumer.DiscoverInde
 
 func InitializeFanoutConsumer(cfg *config.Config) (*consumer.FanoutConsumer, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup2 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	staticProvider := rpc.NewStaticProvider(cfg)
 	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
 	userServiceClient := rpc.NewUserClient(staticProvider, cfg)
-	gormDB, cleanup3 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup3 := db.NewMySQL(cfg, loggerFactoryImpl)
 	fanoutRepo := v1_4.NewFanoutRepo(gormDB)
 	cacheCache, cleanup4 := cache.NewCache(cfg, loggerFactoryImpl)
 	authorTimelineCacheImpl := cache.NewAuthorTimelineCache(cacheCache, cfg, loggerFactoryImpl)
 	hotPoolCache := cache.NewHotPoolCache(cacheCache, cfg)
 	processedMessageRepoImpl := v1_2.NewProcessedMessageRepo(gormDB)
-	fanoutConsumer := consumer.NewFanoutConsumer(jetStreamClient, loggerFactoryImpl, cfg, postServiceClient, userServiceClient, fanoutRepo, authorTimelineCacheImpl, hotPoolCache, processedMessageRepoImpl)
+	fanoutConsumer := consumer.NewFanoutConsumer(rabbitMQClient, loggerFactoryImpl, cfg, postServiceClient, userServiceClient, fanoutRepo, authorTimelineCacheImpl, hotPoolCache, processedMessageRepoImpl)
 	return fanoutConsumer, func() {
 		cleanup4()
 		cleanup3()
@@ -146,11 +146,11 @@ func InitializeFanoutConsumer(cfg *config.Config) (*consumer.FanoutConsumer, fun
 
 func InitializeMediaServiceHandler(cfg *config.Config) (mediav1connect.MediaServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	mediaRepoImpl := v1.NewMediaRepo(gormDB)
-	jetStreamClient, cleanup3 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup3 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	minioClient := oss.NewClient(cfg, loggerFactoryImpl)
-	mediaUsecaseImpl := v1.NewMediaUsecase(mediaRepoImpl, jetStreamClient, gormDB, minioClient)
+	mediaUsecaseImpl := v1.NewMediaUsecase(mediaRepoImpl, rabbitMQClient, gormDB, minioClient)
 	mediaServiceHandler := v1.NewMediaServiceHandler(gormDB, loggerFactoryImpl, mediaUsecaseImpl, mediaRepoImpl)
 	return mediaServiceHandler, func() {
 		cleanup3()
@@ -161,7 +161,7 @@ func InitializeMediaServiceHandler(cfg *config.Config) (mediav1connect.MediaServ
 
 func InitializeAuthServiceHandler(cfg *config.Config) (authv1connect.AuthServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	authRepoImpl := v1_5.NewAuthRepoImpl(gormDB)
 	managerImpl := jwt.NewManager(cfg)
 	authUsecaseImpl := v1_5.NewAuthUsecaseImpl(authRepoImpl, managerImpl, gormDB)
@@ -175,7 +175,7 @@ func InitializeAuthServiceHandler(cfg *config.Config) (authv1connect.AuthService
 // InitializeRedisPoller 浏览计数刷回器装配（cmd/poller 内常驻：Redis 增量 → posts.view_count）
 func InitializeRedisPoller(cfg *config.Config) (*poller.RedisPoller, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	postRepoImpl := v1_3.NewPostRepo(gormDB)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
@@ -191,7 +191,7 @@ func InitializeRedisPoller(cfg *config.Config) (*poller.RedisPoller, func()) {
 // InitializeFanoutCleaner 收件箱保留期清理装配（cmd/poller 内常驻：维护 fanout_timelines 表大小）
 func InitializeFanoutCleaner(cfg *config.Config) (*poller.FanoutCleaner, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	fanoutRepo := v1_4.NewFanoutRepo(gormDB)
 	fanoutCleaner := poller.NewFanoutCleaner(fanoutRepo, cfg, loggerFactoryImpl)
 	return fanoutCleaner, func() {
@@ -204,7 +204,7 @@ func InitializeFanoutCleaner(cfg *config.Config) (*poller.FanoutCleaner, func())
 // 共享给 discover 的热榜/推荐流读路径）
 func InitializeHotPoolRefresher(cfg *config.Config) (*poller.HotPoolRefresher, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	hotRepo := v1_4.NewHotRepo(gormDB)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
 	hotPoolCache := cache.NewHotPoolCache(cacheCache, cfg)
@@ -218,14 +218,14 @@ func InitializeHotPoolRefresher(cfg *config.Config) (*poller.HotPoolRefresher, f
 
 func InitializePostServiceHandler(cfg *config.Config) (postv1connect.PostServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	postRepoImpl := v1_3.NewPostRepo(gormDB)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
 	cachedPostRepo := v1_3.NewCachedPostRepo(postRepoImpl, postEntityCacheImpl, cfg, loggerFactoryImpl)
-	jetStreamClient, cleanup4 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup4 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	textModerator := cms.NewTextModerator(cfg, loggerFactoryImpl)
-	postUsecaseImpl := v1_3.NewPostUsecase(cachedPostRepo, jetStreamClient, textModerator, loggerFactoryImpl)
+	postUsecaseImpl := v1_3.NewPostUsecase(cachedPostRepo, rabbitMQClient, textModerator, loggerFactoryImpl)
 	postServiceHandler := v1_3.NewPostServiceHandler(gormDB, loggerFactoryImpl, postUsecaseImpl, cachedPostRepo)
 	return postServiceHandler, func() {
 		cleanup4()
@@ -244,10 +244,10 @@ func InitializeBFFServiceHandler(cfg *config.Config) (bffv1connect.BFFServiceHan
 	postServiceClient := rpc.NewPostClient(staticProvider, cfg)
 	discoverServiceClient := rpc.NewDiscoverClient(staticProvider, cfg)
 	downstreamRepo := v1_6.NewDownstreamRepo(authServiceClient, userServiceClient, mediaServiceClient, postServiceClient, discoverServiceClient)
-	jetStreamClient, cleanup2 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
+	rabbitMQClient, cleanup2 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
 	postEntityCacheImpl := cache.NewPostEntityCache(cacheCache, cfg, loggerFactoryImpl)
-	bffUsecaseImpl := v1_6.NewBFFUsecase(downstreamRepo, jetStreamClient, postEntityCacheImpl, loggerFactoryImpl)
+	bffUsecaseImpl := v1_6.NewBFFUsecase(downstreamRepo, rabbitMQClient, postEntityCacheImpl, loggerFactoryImpl)
 	limiter := ratelimit.FromConfig(cfg)
 	bffServiceHandler := v1_6.NewBFFServiceHandler(loggerFactoryImpl, bffUsecaseImpl, limiter)
 	return bffServiceHandler, func() {
@@ -259,13 +259,13 @@ func InitializeBFFServiceHandler(cfg *config.Config) (bffv1connect.BFFServiceHan
 
 func InitializeUserServiceHandler(cfg *config.Config) (userv1connect.UserServiceHandler, func()) {
 	loggerFactoryImpl, cleanup := logger.NewLoggerFactory(cfg)
-	gormDB, cleanup2 := db.NewPG(cfg, loggerFactoryImpl)
+	gormDB, cleanup2 := db.NewMySQL(cfg, loggerFactoryImpl)
 	userRepoImpl := v1_7.NewUserRepo(gormDB)
 	cacheCache, cleanup3 := cache.NewCache(cfg, loggerFactoryImpl)
 	userEntityCacheImpl := cache.NewUserEntityCache(cacheCache, cfg)
 	cachedUserRepo := v1_7.NewCachedUserRepo(userRepoImpl, userEntityCacheImpl, cfg, loggerFactoryImpl)
-	jetStreamClient, cleanup4 := mq.NewJetStreamClient(cfg, loggerFactoryImpl)
-	userUsecaseImpl := v1_7.NewUserUsecase(cachedUserRepo, gormDB, jetStreamClient)
+	rabbitMQClient, cleanup4 := mq.NewRabbitMQClient(cfg, loggerFactoryImpl)
+	userUsecaseImpl := v1_7.NewUserUsecase(cachedUserRepo, gormDB, rabbitMQClient)
 	userServiceHandler := v1_7.NewUserServiceHandler(gormDB, loggerFactoryImpl, userUsecaseImpl, cachedUserRepo)
 	return userServiceHandler, func() {
 		cleanup4()
@@ -289,7 +289,7 @@ var Services = wire.NewSet(v1.NewMediaServiceHandler, wire.Bind(new(mediav1conne
 
 var Usecases = wire.NewSet(v1.NewMediaUsecase, wire.Bind(new(v1.MediaUsecase), new(*v1.MediaUsecaseImpl)), v1_5.NewAuthUsecaseImpl, wire.Bind(new(v1_5.AuthUsecase), new(*v1_5.AuthUsecaseImpl)), v1_3.NewPostUsecase, wire.Bind(new(v1_3.PostUsecase), new(*v1_3.PostUsecaseImpl)), v1_7.NewUserUsecase, wire.Bind(new(v1_7.UserUsecase), new(*v1_7.UserUsecaseImpl)))
 
-var Middlewares = wire.NewSet(cache.NewCache, cache.NewUserEntityCache, wire.Bind(new(cache.UserEntityCache), new(*cache.UserEntityCacheImpl)), cache.NewPostEntityCache, wire.Bind(new(cache.PostEntityCache), new(*cache.PostEntityCacheImpl)), cache.NewAuthorTimelineCache, wire.Bind(new(cache.AuthorTimelineCache), new(*cache.AuthorTimelineCacheImpl)), cache.NewHotPoolCache, cache.NewSeenCache, db.NewPG, mq.NewJetStreamClient, wire.Bind(new(mq.MQClient), new(*mq.JetStreamClient)), logger.NewLoggerFactory, wire.Bind(new(logger.LoggerFactory), new(*logger.LoggerFactoryImpl)), oss.NewClient, wire.Bind(new(oss.S3Repo), new(*oss.MinioClient)), meili.NewClient, wire.Bind(new(meili.MeiliRepo), new(*meili.MeiliClient)), cms.NewTextModerator, cms.NewImageModerator)
+var Middlewares = wire.NewSet(cache.NewCache, cache.NewUserEntityCache, wire.Bind(new(cache.UserEntityCache), new(*cache.UserEntityCacheImpl)), cache.NewPostEntityCache, wire.Bind(new(cache.PostEntityCache), new(*cache.PostEntityCacheImpl)), cache.NewAuthorTimelineCache, wire.Bind(new(cache.AuthorTimelineCache), new(*cache.AuthorTimelineCacheImpl)), cache.NewHotPoolCache, cache.NewSeenCache, db.NewMySQL, mq.NewRabbitMQClient, wire.Bind(new(mq.MQClient), new(*mq.RabbitMQClient)), logger.NewLoggerFactory, wire.Bind(new(logger.LoggerFactory), new(*logger.LoggerFactoryImpl)), oss.NewClient, wire.Bind(new(oss.S3Repo), new(*oss.MinioClient)), meili.NewClient, wire.Bind(new(meili.MeiliRepo), new(*meili.MeiliClient)), cms.NewTextModerator, cms.NewImageModerator)
 
 var Utils = wire.NewSet(jwt.NewManager, wire.Bind(new(jwt.Manager), new(*jwt.ManagerImpl)), jwt.NewServerInterceptor)
 

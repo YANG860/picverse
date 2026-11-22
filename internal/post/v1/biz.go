@@ -863,7 +863,7 @@ func (u *PostUsecaseImpl) SyncPostStat(ctx context.Context, req *postv1.SyncPost
 	}
 
 	// 单事务内逐字段更新，保证部分更新的原子性；
-	// PG 中存在的行即使值不变 UPDATE 也计 1 行，故任一更新 0 行即视为帖子不存在，整体回滚
+	// 依赖 UPDATE 匹配行计数（值不变也计 1 行）：任一更新 0 行即视为帖子不存在，整体回滚
 	err = u.Repo.Transaction(func(repo PostRepository) error {
 		if updateLike {
 			info, err := repo.UpdatePostLikeCount(ctx, postID.Int64(), req.GetLikeCount().GetValue())

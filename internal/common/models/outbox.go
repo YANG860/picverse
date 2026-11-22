@@ -19,7 +19,7 @@ type OutBoxEntry struct {
 	SendAt  int64  `gorm:"type:bigint;not null;comment:发送时间" json:"send_at"`
 
 	Header  map[string]string `gorm:"type:json;comment:头部信息" json:"header"`
-	Payload []byte            `gorm:"type:bytea;not null;comment:负载数据" json:"payload"`
+	Payload []byte            `gorm:"type:blob;not null;comment:负载数据" json:"payload"`
 
 	Status     Status `gorm:"type:integer;not null;comment:状态" json:"status"`
 	RetryCount int    `gorm:"type:integer;not null;default:0;comment:发布重试次数" json:"retry_count"`
